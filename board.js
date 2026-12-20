@@ -2,7 +2,7 @@
 // Arrows from a request type to an owner become the routing rule that suggests who gets a new task.
 const Board = (() => {
   const NS = 'http://www.w3.org/2000/svg';
-  const W = 170, H = 52;
+  const W = 200, H = 52;
   const TYPES = {
     request: { label: 'Request type', cls: 'n-request' },
     owner: { label: 'Owner', cls: 'n-owner' },
@@ -100,7 +100,7 @@ const Board = (() => {
       el('rect', { width: W, height: H, rx: 10 }, g);
       const kind = el('text', { x: 10, y: 16, class: 'node-kind' }, g); kind.textContent = TYPES[n.type]?.label || '';
       const t = el('text', { x: 10, y: 37, class: 'node-label' }, g);
-      t.textContent = n.label.length > 22 ? n.label.slice(0, 21) + '…' : n.label;
+      t.textContent = n.label.length > 27 ? n.label.slice(0, 26) + '…' : n.label;
       const title = el('title', {}, g); title.textContent = n.label;
       const h = el('circle', { cx: W, cy: H / 2, r: 9, class: 'handle' }, g);
       h.addEventListener('pointerdown', ev => startConnect(ev, n));

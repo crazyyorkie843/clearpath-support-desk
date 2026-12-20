@@ -4,10 +4,10 @@
 
 const STATUSES = ['New', 'Routed', 'Waiting on owner', 'Waiting on customer', 'Done'];
 const PRIORITIES = ['Low', 'Normal', 'High', 'Urgent'];
-const CHANNELS = ['Email', 'Phone call', 'Text', 'Video call', 'In person', 'Other'];
-const KINDS = ['Question', 'Problem / bug', 'Feature request', 'Feedback', 'Billing / account', 'Training / how-to'];
-const SOURCES = ['Plaud', 'In-app recording', 'Phone recorder', 'Video call recording', 'Other'];
-const DEFAULT_CATEGORIES = ['Estimating', 'CRM & customers', 'Jobs & scheduling', 'Video tools', 'Billing & account', 'Login & access', 'Bug report', 'Feature request', 'Training / how-to', 'Other'];
+const CHANNELS = ['Email', 'Phone call', 'Text', 'Video call', 'Slack', 'In person', 'Other'];
+const KINDS = ['Question', 'Problem / bug', 'Feature request', 'Feedback', 'Billing / account', 'Training / how-to', 'Coaching (pricing / strategy)', 'Not support'];
+const SOURCES = ['Plaud', 'Fathom', 'In-app recording', 'Phone recorder', 'Video call recording', 'Other'];
+const OLD_DEFAULT_CATEGORIES = ['Estimating', 'CRM & customers', 'Jobs & scheduling', 'Video tools', 'Billing & account', 'Login & access', 'Bug report', 'Feature request', 'Training / how-to', 'Other'];
 
 // ---------- in-memory cache of the database ----------
 const S = { tasks: [], conversations: [], contacts: [], owners: [], categories: [], recordings: [], templates: [], board: null };
@@ -66,6 +66,7 @@ function suggestFor(category) {
   const r = Board.rules(S.board);
   const key = category.toLowerCase();
   let owners = r.ownerFor[key] || [];
+  if (!owners.length) owners = (S.categories.find(c => c.name.toLowerCase() === key)?.owners || []).filter(o => S.owners.some(x => x.name === o));
   if (!owners.length) owners = S.owners.filter(o => (o.handles || []).some(h => h.toLowerCase() === key)).map(o => o.name);
   const actions = [...(r.actionFor[key] || []), ...owners.flatMap(o => r.actionFor[o.toLowerCase()] || [])];
   return { owners: [...new Set(owners)], actions: [...new Set(actions)] };
@@ -125,7 +126,7 @@ function taskItem(t) {
       <div class="meta">${t.customer ? `<span>👤 ${esc(t.customer)}</span>` : ''}${t.channel ? `<span>${esc(t.channel)}</span>` : ''}${cat}${pr}${t.kind ? `<span>${esc(t.kind)}</span>` : ''}${t.votes > 1 ? `<span class="votes">×${t.votes} asks</span>` : ''}</div>
       ${t.followUp ? `<div class="meta">↪ ${esc(t.followUp)} ${t.followUpDue ? `<span class="${dueClass(t)}">· ${esc(dueText(t))}</span>` : ''}</div>` : (t.followUpDue ? `<div class="meta"><span class="${dueClass(t)}">${esc(dueText(t))}</span></div>` : '')}
     </div>
-    <div class="side"><span class="pill s-${slug(t.status)}">${esc(t.status)}</span>${t.owner ? `<span class="small">→ <b>${esc(t.owner)}</b></span>` : '<span class="small muted">Unassigned</span>'}<span class="small muted">${fmtDT(t.createdAt)}</span></div>
+    <div class="side"><span class="pill s-${slug(t.status)}">${esc(t.status)}</span>${t.owner ? `<span class="small">→ <b>${esc(t.owner)}</b>${t.owner2 ? ` + <b>${esc(t.owner2)}</b>` : ''}</span>` : '<span class="small muted">Unassigned</span>'}${t.reply && !t.replySent ? `<span class="small ${t.replyApproved ? '' : 'due-today'}">${t.replyApproved ? 'Reply approved' : 'Reply needs approval'}</span>` : ''}<span class="small muted">${fmtDT(t.createdAt)}</span></div>
   </div>`;
 }
 function convItem(c) {
@@ -156,7 +157,7 @@ function viewToday(v) {
   const unassigned = open.filter(t => !t.owner);
   const todays = S.conversations.filter(c => localDate(c.at || c.createdAt) === d);
   const byOwner = {};
-  for (const t of open) (byOwner[t.owner || 'Unassigned'] ||= []).push(t);
+  for (const t of open) { (byOwner[t.owner || 'Unassigned'] ||= []).push(t); if (t.owner2) (byOwner[t.owner2] ||= []).push(t); }
   v.innerHTML = `
     <div class="cards">
       <div class="stat" data-go="tasks?open"><b>${open.length}</b><span>Open tasks</span></div>
@@ -190,7 +191,7 @@ function filterTasks(f) {
     if (f.status === 'today' && !(t.status !== 'Done' && t.followUpDue === d)) return false;
     if (f.status === 'unassigned' && !(t.status !== 'Done' && !t.owner)) return false;
     if (STATUSES.includes(f.status) && t.status !== f.status) return false;
-    if (f.owner && (t.owner || 'Unassigned') !== f.owner) return false;
+    if (f.owner && (t.owner || 'Unassigned') !== f.owner && t.owner2 !== f.owner) return false;
     if (f.category && t.category !== f.category) return false;
     if (f.kind && t.kind !== f.kind) return false;
     if (f.q && !JSON.stringify(t).toLowerCase().includes(f.q.toLowerCase())) return false;
@@ -222,30 +223,67 @@ function viewTasks(v) {
 }
 function debounce(fn, ms) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 
+function catInfo(name) { return S.categories.find(c => c.name === name) || {}; }
+// Warn about things the playbook says never to write down (passwords, card numbers, bank info, EINs).
+function sensitiveHits(text) {
+  const t = String(text || '');
+  const hits = [];
+  if (/\b(?:\d[ -]?){13,16}\b/.test(t)) hits.push('a card-like number');
+  if (/\b\d{2}-\d{7}\b/.test(t) || /\bEIN\s*[:#]?\s*\d{9}\b/i.test(t)) hits.push('an EIN');
+  if (/\b(password|passcode|pwd)\s*[:=]/i.test(t) || /\bpassword is\b/i.test(t)) hits.push('a password');
+  if (/\b(routing|account)\s*(number|no\.?|#)\s*[:#]?\s*\d{6,}/i.test(t)) hits.push('bank details');
+  return hits;
+}
+// The playbook's writing rules: no jargon, no fluff, no emojis, start with "Hey [name]".
+function styleIssues(text) {
+  const t = String(text || ''), low = t.toLowerCase(), out = [];
+  const words = PLAYBOOK.jargon.filter(w => new RegExp(`\\b${w.replace(/ /g, '\\s+')}s?\\b`, 'i').test(low));
+  if (words.length) out.push(`jargon: ${words.join(', ')}`);
+  for (const f of PLAYBOOK.fluff) if (low.includes(f)) out.push(`fluff: "${f}"`);
+  if (/\p{Extended_Pictographic}/u.test(t)) out.push('emoji');
+  if (t.trim() && !/^hey\b/i.test(t.trim())) out.push('start with "Hey [first name],"');
+  if (/\bit'?s fixed\b/i.test(t)) out.push('"it\'s fixed": only once it\'s live and you checked it');
+  return out;
+}
 function taskForm(t, preset = {}) {
   const isNew = !t;
-  t = t || { status: 'New', priority: 'Normal', channel: 'Email', votes: 1, history: [], ...preset };
+  t = t || { status: 'New', priority: 'Normal', channel: 'Email', votes: 1, history: [], checks: {}, ...preset };
+  if (isNew && t.customer) { const ct = S.contacts.find(c => c.name.toLowerCase() === t.customer.toLowerCase()); if (ct) { t.setup = t.setup || ct.setup; t.plan = t.plan || ct.plan; } }
   const conv = t.conversationId && S.conversations.find(c => c.id === t.conversationId);
   const recs = S.recordings.filter(r => (r.taskIds || []).includes(t.id));
   openModal(`
     <form id="tf">
       <div class="modal-head"><h2>${isNew ? 'New task' : 'Task'}</h2><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>
-      <div class="field"><label>What's the request?</label><input name="title" required value="${esc(t.title)}" placeholder="e.g. Can't export estimate to PDF" autofocus></div>
+      <div class="field"><label>What's the request?</label><input name="title" required value="${esc(t.title)}" placeholder="e.g. Scorecard shows the wrong revenue" autofocus></div>
       <div class="grid3">
-        <div class="field"><label>Customer</label><input name="customer" list="dlContacts" value="${esc(t.customer)}" placeholder="Name or company"></div>
+        <div class="field"><label>Customer</label><input name="customer" id="tfCust" list="dlContacts" value="${esc(t.customer)}" placeholder="Name or company"></div>
+        <div class="field"><label>HighLevel setup</label><select name="setup" id="tfSetup">${opts(PLAYBOOK.setups, t.setup || 'Not checked yet')}</select></div>
+        <div class="field"><label>Plan</label><select name="plan" id="tfPlan">${opts(PLAYBOOK.plans, t.plan || 'Unknown')}</select></div>
+      </div>
+      <div class="grid3">
         <div class="field"><label>Came in by</label><select name="channel">${opts(CHANNELS, t.channel)}</select></div>
         <div class="field"><label>Type</label><select name="kind">${opts(KINDS, t.kind, '—')}</select></div>
-      </div>
-      <div class="grid3">
-        <div class="field"><label>Category</label><select name="category" id="tfCat">${opts(catNames(), t.category, '— choose —')}</select></div>
-        <div class="field"><label>Route to owner</label><select name="owner" id="tfOwner">${opts(ownerNames(), t.owner, 'Unassigned')}</select><div class="suggest" id="tfSuggest"></div></div>
         <div class="field"><label>Priority</label><select name="priority">${opts(PRIORITIES, t.priority)}</select></div>
       </div>
-      <div class="field"><label>Details</label><textarea name="details" placeholder="What the customer said, steps, screenshots mentioned, account info…">${esc(t.details)}</textarea></div>
       <div class="grid3">
-        <div class="field" style="grid-column: span 2"><label>Follow-up action</label><input name="followUp" id="tfFollow" list="dlActions" value="${esc(t.followUp)}" placeholder="e.g. Call customer back with fix"></div>
+        <div class="field"><label>Category</label><select name="category" id="tfCat"><option value="">— choose —</option>${catGroups(t.category)}</select></div>
+        <div class="field"><label>Route to owner</label><select name="owner" id="tfOwner">${opts(ownerNames(), t.owner, 'Unassigned')}</select><div class="suggest" id="tfSuggest"></div></div>
+        <div class="field"><label>Also tag</label><select name="owner2" id="tfOwner2">${opts(ownerNames(), t.owner2, '—')}</select></div>
+      </div>
+      <div id="tfTip"></div>
+      <div id="tfChecks"></div>
+      <div class="field"><label>Details</label><textarea name="details" id="tfDetails" placeholder="What the customer said and saw. Never write down passwords, card numbers, bank info or EINs.">${esc(t.details)}</textarea><div class="suggest" id="tfSens"></div></div>
+      <div class="grid3">
+        <div class="field" style="grid-column: span 2"><label>Follow-up action</label><input name="followUp" id="tfFollow" list="dlActions" value="${esc(t.followUp)}" placeholder="e.g. Call customer back"></div>
         <div class="field"><label>Follow-up due</label><input type="date" name="followUpDue" value="${esc(t.followUpDue)}"></div>
       </div>
+      <details ${t.reply ? 'open' : ''}><summary class="small" style="cursor:pointer;margin-bottom:8px"><b>Reply to the customer</b> ${t.reply ? (t.replySent ? '· ✅ sent' : t.replyApproved ? '· approved, not sent' : '· waiting for approval') : ''}</summary>
+        <div class="row" style="margin-bottom:6px"><select id="tfTpl" style="width:auto"><option value="">Start from a template…</option>${S.templates.map(x => `<option value="${x.id}">${esc(x.title)}</option>`).join('')}</select><button type="button" class="btn small" id="tfReplyCopy">Copy reply</button></div>
+        <textarea name="reply" id="tfReply" style="min-height:140px" placeholder="Hey [first name],">${esc(t.reply)}</textarea>
+        <div class="suggest" id="tfStyle"></div>
+        <div class="row small" style="margin:6px 0 12px"><label style="margin:0"><input type="checkbox" name="replyApproved" value="1" ${t.replyApproved ? 'checked' : ''} style="width:auto"> Exact text approved by ${esc(t.owner || 'the owner')}</label>
+        <label style="margin:0"><input type="checkbox" name="replySent" value="1" ${t.replySent ? 'checked' : ''} style="width:auto"> Sent and checked in Sent</label></div>
+      </details>
       <div class="grid3">
         <div class="field"><label>Status</label><select name="status">${opts(STATUSES, t.status)}</select></div>
         <div class="field"><label>Times asked (repeat requests)</label><input type="number" min="1" name="votes" value="${esc(t.votes || 1)}"></div>
@@ -255,42 +293,74 @@ function taskForm(t, preset = {}) {
       ${recs.length ? `<p class="small">Recordings: ${recs.map(r => `<a href="#" data-rec-link="${r.id}">${esc(r.title)}</a>`).join(', ')}</p>` : ''}
       ${(t.history || []).length ? `<h3>History</h3><div class="history">${[...t.history].reverse().map(h => `<div><span class="muted">${fmtDT(h.at)}</span> — ${esc(h.text)}</div>`).join('')}</div>` : ''}
       <datalist id="dlContacts">${S.contacts.map(c => `<option value="${esc(c.name)}">${esc(c.company || '')}</option>`).join('')}</datalist>
-      <datalist id="dlActions">${[...new Set(S.board.nodes.filter(n => n.type === 'action').map(n => n.label))].map(a => `<option value="${esc(a)}">`).join('')}</datalist>
+      <datalist id="dlActions">${[...new Set([...S.board.nodes.filter(n => n.type === 'action').map(n => n.label), ...S.categories.map(c => c.followUp).filter(Boolean)])].map(a => `<option value="${esc(a)}">`).join('')}</datalist>
       <div class="modal-foot">
-        ${!isNew ? '<button type="button" class="btn danger" id="tfDel">Delete</button><button type="button" class="btn" id="tfVote">＋1 asked again</button><button type="button" class="btn" id="tfCopy">Copy summary</button>' : ''}
+        ${!isNew ? '<button type="button" class="btn danger" id="tfDel">Delete</button><button type="button" class="btn" id="tfVote">＋1 asked again</button><button type="button" class="btn" id="tfCopy">Copy for Slack</button>' : ''}
         <span class="spacer"></span>
         <button type="button" class="btn" data-close>Cancel</button>
-        <button class="btn primary">${isNew ? 'Save task' : 'Save'}</button>
+        <button class="btn primary" id="tfSave">${isNew ? 'Save task' : 'Save'}</button>
       </div>
     </form>`, root => {
-    const cat = $('#tfCat', root), own = $('#tfOwner', root), sug = $('#tfSuggest', root), fol = $('#tfFollow', root);
+    const cat = $('#tfCat', root), own = $('#tfOwner', root), own2 = $('#tfOwner2', root), sug = $('#tfSuggest', root), fol = $('#tfFollow', root);
+    const checks = { ...(t.checks || {}) };
+    const showChecks = () => {
+      const ci = catInfo(cat.value);
+      $('#tfTip', root).innerHTML = ci.tip ? `<p class="small" style="margin:0 0 10px">💡 ${esc(ci.tip)}</p>` : '';
+      const items = ci.collect || [];
+      $('#tfChecks', root).innerHTML = items.length ? `<div class="field"><label>What to collect (from the playbook)</label><div class="chips">${items.map((x, i) => `<label class="chip" style="padding-right:10px;color:var(--ink)"><input type="checkbox" data-ck="${i}" ${checks[x] ? 'checked' : ''} style="width:auto"> ${esc(x)}</label>`).join('')}</div></div>` : '';
+      $$('[data-ck]', root).forEach(b => b.onchange = () => { checks[items[+b.dataset.ck]] = b.checked; });
+    };
     const showSuggest = (auto) => {
       const s = suggestFor(cat.value);
-      if (!s.owners.length) { sug.innerHTML = cat.value ? '<span class="muted">No route for this category yet. Draw one on the routing board.</span>' : ''; return; }
+      const ci = catInfo(cat.value);
+      if (auto && !fol.value && (s.actions[0] || ci.followUp)) fol.value = ci.followUp || s.actions[0];
+      if (!s.owners.length) { sug.innerHTML = cat.value ? '<span class="muted">No owner for this one. Handle it yourself or pick someone.</span>' : ''; return; }
       if (auto && !own.value) own.value = s.owners[0];
-      if (auto && !fol.value && s.actions[0]) fol.value = s.actions[0];
+      if (auto && !own2.value && s.owners[1]) own2.value = s.owners[1];
       sug.innerHTML = 'Route: ' + s.owners.map(o => `<button type="button" class="btn small" data-o="${esc(o)}">${esc(o)}</button>`).join(' ');
       $$('[data-o]', sug).forEach(b => b.onclick = () => { own.value = b.dataset.o; });
     };
-    cat.onchange = () => showSuggest(true);
-    showSuggest(false);
+    cat.onchange = () => { showSuggest(true); showChecks(); };
+    showSuggest(false); showChecks();
+    $('#tfCust', root).onchange = e => { const ct = S.contacts.find(c => c.name.toLowerCase() === e.target.value.trim().toLowerCase()); if (ct) { if (ct.setup) $('#tfSetup', root).value = ct.setup; if (ct.plan) $('#tfPlan', root).value = ct.plan; } };
+    const sens = () => { const h = sensitiveHits($('#tfDetails', root).value + '\n' + $('#tfReply', root).value); $('#tfSens', root).innerHTML = h.length ? `<span class="overdue">⚠️ This looks like ${h.join(' and ')}. The playbook says never to write these down. Please remove it.</span>` : ''; return h; };
+    const style = () => { const s = styleIssues($('#tfReply', root).value); $('#tfStyle', root).innerHTML = s.length && $('#tfReply', root).value.trim() ? `<span class="due-today">Check: ${esc(s.join(' · '))}</span>` : ''; };
+    $('#tfDetails', root).oninput = debounce(sens, 300);
+    $('#tfReply', root).oninput = debounce(() => { sens(); style(); }, 300);
+    sens(); style();
+    $('#tfTpl', root).onchange = e => {
+      const tp = S.templates.find(x => x.id === e.target.value); if (!tp) return;
+      const first = ($('#tfCust', root).value || '').split(/\s+/)[0];
+      $('#tfReply', root).value = fillTemplate(tp.body, first); style(); e.target.value = '';
+    };
+    $('#tfReplyCopy', root).onclick = () => copy($('#tfReply', root).value);
     $('#tf', root).onsubmit = async e => {
       e.preventDefault();
+      if (sens().length && !confirmInline($('#tfSave', root))) { toast('Sensitive info found. Tap Save again to keep it anyway.', 4000); return; }
       const o = formObj(e.target);
-      const rec = { ...t, ...o, votes: Math.max(1, parseInt(o.votes) || 1) };
+      const rec = { ...t, ...o, votes: Math.max(1, parseInt(o.votes) || 1), replyApproved: !!o.replyApproved, replySent: !!o.replySent, checks };
+      if (rec.owner2 === rec.owner) rec.owner2 = '';
       delete rec.note;
       const hist = [...(t.history || [])];
-      if (isNew) hist.push({ at: stamp(), text: `Created${rec.owner ? ' and routed to ' + rec.owner : ''}` });
+      const route = [rec.owner, rec.owner2].filter(Boolean).join(' + ');
+      if (isNew) hist.push({ at: stamp(), text: `Created${route ? ' and routed to ' + route : ''}` });
       else {
-        if (o.owner !== (t.owner || '')) hist.push({ at: stamp(), text: o.owner ? `Routed to ${o.owner}` : 'Unassigned' });
+        if ((o.owner || '') !== (t.owner || '') || (o.owner2 || '') !== (t.owner2 || '')) hist.push({ at: stamp(), text: route ? `Routed to ${route}` : 'Unassigned' });
         if (o.status !== t.status) hist.push({ at: stamp(), text: `Status: ${t.status} → ${o.status}` });
+        if (rec.replyApproved && !t.replyApproved) hist.push({ at: stamp(), text: 'Reply approved' });
+        if (rec.replySent && !t.replySent) hist.push({ at: stamp(), text: 'Reply sent and checked in Sent' });
       }
       if (o.note) hist.push({ at: stamp(), text: o.note });
       if (isNew && rec.owner && rec.status === 'New') rec.status = 'Routed';
       rec.history = hist;
       if (rec.status === 'Done' && !t.doneAt) rec.doneAt = stamp();
       const saved = await DB.put('tasks', rec);
-      if (rec.customer) await ensureContact(rec.customer);
+      if (rec.customer) {
+        await ensureContact(rec.customer);
+        const ct = (await DB.all('contacts')).find(c => c.name.toLowerCase() === rec.customer.toLowerCase());
+        if (ct && ((rec.setup && rec.setup !== 'Not checked yet' && ct.setup !== rec.setup) || (rec.plan && rec.plan !== 'Unknown' && ct.plan !== rec.plan)))
+          await DB.put('contacts', { ...ct, setup: rec.setup !== 'Not checked yet' ? rec.setup : ct.setup, plan: rec.plan !== 'Unknown' ? rec.plan : ct.plan });
+      }
       if (isNew && rec.conversationId) {
         const c = S.conversations.find(x => x.id === rec.conversationId);
         if (c) await DB.put('conversations', { ...c, taskIds: [...new Set([...(c.taskIds || []), saved.id])] });
@@ -306,6 +376,22 @@ function taskForm(t, preset = {}) {
     $$('[data-rec-link]', root).forEach(a => a.onclick = e => { e.preventDefault(); recordingForm(S.recordings.find(r => r.id === a.dataset.recLink)); });
   });
 }
+function catGroups(sel) {
+  const groups = {};
+  for (const c of S.categories) (groups[c.group || 'Other'] ||= []).push(c.name);
+  const order = ['Operations', 'Sales & Marketing', 'Other'];
+  return Object.keys(groups).sort((a, b) => (order.indexOf(a) + 1 || 9) - (order.indexOf(b) + 1 || 9))
+    .map(g => `<optgroup label="${esc(g === 'Operations' ? 'Operations (Austin)' : g === 'Sales & Marketing' ? 'Sales & Marketing (Jacob)' : g)}">${opts(groups[g], sel)}</optgroup>`).join('');
+}
+function fillTemplate(body, first) {
+  let out = body;
+  if (first) out = out.replace(/\{first name\}/g, first);
+  if (mySignoff) out = out.replace(/\{my name\}/g, mySignoff);
+  return out;
+}
+let mySignoff = '';
+// Templates contain {placeholders}; ignore those when checking style.
+function tplIssues(body) { return styleIssues(String(body || '').replace(/\{[^}]*\}/g, 'x')); }
 // Two-tap confirm without a blocking dialog.
 function confirmInline(btn) {
   if (btn.dataset.armed) return true;
@@ -314,7 +400,9 @@ function confirmInline(btn) {
   return false;
 }
 function taskSummary(t) {
-  return [`${t.title}`, t.customer && `Customer: ${t.customer}`, t.channel && `Came in by: ${t.channel}`, t.category && `Category: ${t.category}`, t.kind && `Type: ${t.kind}`, `Priority: ${t.priority}`, t.owner && `Owner: ${t.owner}`, t.followUp && `Follow-up: ${t.followUp}${t.followUpDue ? ' (due ' + fmtD(t.followUpDue) + ')' : ''}`, t.votes > 1 && `Asked ${t.votes} times`, t.details && `\n${t.details}`].filter(Boolean).join('\n');
+  const checks = Object.entries(t.checks || {}).filter(([, v]) => v).map(([k]) => k);
+  return [`*${t.title}*`, t.customer && `Customer: ${t.customer}${t.setup && t.setup !== 'Not checked yet' ? ` (${t.setup})` : ''}${t.plan && t.plan !== 'Unknown' ? ` · ${t.plan}` : ''}`, t.category && `Area: ${t.category}`, t.kind && `Type: ${t.kind}`, t.priority !== 'Normal' && `Priority: ${t.priority}`,
+    (t.owner || t.owner2) && `Owner: ${[t.owner, t.owner2].filter(Boolean).join(' + ')}`, t.followUp && `Next: ${t.followUp}${t.followUpDue ? ' (by ' + fmtD(t.followUpDue) + ')' : ''}`, t.votes > 1 && `Asked ${t.votes} times`, checks.length && `Collected: ${checks.join('; ')}`, t.details && `\n${t.details}`].filter(Boolean).join('\n');
 }
 async function ensureContact(name) {
   if (!name || S.contacts.some(c => c.name.toLowerCase() === name.toLowerCase())) return;
@@ -341,6 +429,11 @@ function viewConversations(v) {
   $('#expConv', v).onclick = () => exportCSV('conversations', list);
   bindItems(v);
 }
+function callSummary(c) {
+  return [`*${c.channel === 'Phone call' ? 'Call' : c.channel || 'Conversation'} with ${c.customer || 'customer'}*${c.subject ? ': ' + c.subject : ''}`,
+    c.found && `Found: ${c.found}`, c.fixed && `Fixed: ${c.fixed}`, c.open && `Still open: ${c.open}`, c.nextOwner && `Next step: ${c.nextOwner}`,
+    !c.found && !c.fixed && c.summary && c.summary].filter(Boolean).join('\n');
+}
 function toLocalInput(iso) { const d = iso ? new Date(iso) : new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); }
 function convForm(c, preset = {}) {
   const isNew = !c;
@@ -360,16 +453,22 @@ function convForm(c, preset = {}) {
         <div class="field"><label>When</label><input type="datetime-local" name="at" value="${toLocalInput(c.at)}"></div>
       </div>
       <div class="grid2">
-        <div class="field"><label>Category</label><select name="category">${opts(catNames(), c.category, '—')}</select></div>
+        <div class="field"><label>Category</label><select name="category"><option value="">—</option>${catGroups(c.category)}</select></div>
         <div class="field"><label>Duration (minutes, calls)</label><input type="number" min="0" step="0.5" name="durationMin" value="${c.duration ? (c.duration / 60).toFixed(1) : ''}"></div>
       </div>
       <div class="field"><label>Summary / what they need</label><textarea name="summary">${esc(c.summary)}</textarea></div>
       <div class="field"><label>Notes (what you told them, next steps)</label><textarea name="notes">${esc(c.notes)}</textarea></div>
+      <div class="grid2">
+        <div class="field"><label>What I found</label><input name="found" value="${esc(c.found)}"></div>
+        <div class="field"><label>What I fixed</label><input name="fixed" value="${esc(c.fixed)}"></div>
+        <div class="field"><label>Still open</label><input name="open" value="${esc(c.open)}"></div>
+        <div class="field"><label>Next step owner</label><select name="nextOwner">${opts(ownerNames(), c.nextOwner, '—')}</select></div>
+      </div>
       ${tasks.length ? `<h3>Tasks from this conversation</h3><div class="list boxed">${tasks.map(taskItem).join('')}</div>` : ''}
       ${recs.length ? `<p class="small">Recordings: ${recs.map(r => `<a href="#" data-rec-link="${r.id}">${esc(r.title)}</a>`).join(', ')}</p>` : ''}
       <datalist id="dlContacts2">${S.contacts.map(x => `<option value="${esc(x.name)}">`).join('')}</datalist>
       <div class="modal-foot">
-        ${!isNew ? '<button type="button" class="btn danger" id="cfDel">Delete</button>' : ''}
+        ${!isNew ? '<button type="button" class="btn danger" id="cfDel">Delete</button><button type="button" class="btn" id="cfSum">Copy summary for Slack</button>' : ''}
         <span class="spacer"></span>
         <button type="button" class="btn" data-close>Cancel</button>
         <button type="submit" class="btn" name="andTask" value="1">Save + create task</button>
@@ -389,6 +488,7 @@ function convForm(c, preset = {}) {
       closeModal(); toast('Conversation saved');
       if (andTask) taskForm(null, { title: rec.subject || '', customer: rec.customer, channel: rec.channel, category: rec.category, details: rec.summary, conversationId: saved.id });
     };
+    if (!isNew) $('#cfSum', root).onclick = () => copy(callSummary(c));
     if (!isNew) $('#cfDel', root).onclick = async () => { if (confirmInline($('#cfDel', root))) { await DB.remove('conversations', c.id); closeModal(); toast('Deleted'); } };
   });
 }
@@ -402,18 +502,26 @@ function liveCall() {
       <div class="modal-head"><h2>📞 Live call</h2><span class="timer" id="lcTimer">0:00</span></div>
       <div class="grid3">
         <div class="field"><label>Caller</label><input name="customer" list="dlContacts3" autofocus placeholder="Name"></div>
-        <div class="field"><label>Phone / company</label><input name="phone"></div>
+        <div class="field"><label>Company / account email</label><input name="phone"></div>
         <div class="field"><label>Direction</label><select name="direction">${opts(['Inbound', 'Outbound'], 'Inbound')}</select></div>
       </div>
       <div class="grid2">
         <div class="field"><label>What's it about?</label><input name="subject" placeholder="Short subject"></div>
-        <div class="field"><label>Category</label><select name="category">${opts(catNames(), '', '—')}</select></div>
+        <div class="field"><label>Category</label><select name="category"><option value="">—</option>${catGroups('')}</select></div>
       </div>
-      <div class="field"><label>Notes (type as you talk)</label><textarea name="summary" style="min-height:160px" placeholder="Issue, account details, what you promised…"></textarea></div>
+      <div class="row small" style="margin-bottom:10px"><label style="margin:0;color:var(--ink)"><input type="checkbox" name="verified" value="1" style="width:auto"> Verified name, company and account email</label>
+        <label style="margin:0;color:var(--ink)"><input type="checkbox" name="consent" value="1" style="width:auto"> Asked "Mind if I record so I don't miss anything?"</label></div>
+      <div class="field"><label>Notes (type as you talk)</label><textarea name="summary" style="min-height:120px" placeholder="What they're seeing, what you tried… Never write down passwords, cards or EINs."></textarea></div>
+      <div class="grid2">
+        <div class="field"><label>What I found</label><input name="found"></div>
+        <div class="field"><label>What I fixed live</label><input name="fixed"></div>
+        <div class="field"><label>Still open</label><input name="open"></div>
+        <div class="field"><label>Next step owner</label><select name="nextOwner">${opts(ownerNames(), '', '—')}</select></div>
+      </div>
       <div class="row">
         ${window.MediaRecorder ? '<button type="button" class="btn" id="lcRec">🎙️ Record audio on this device</button><span id="lcRecState" class="small muted"></span>' : ''}
       </div>
-      <p class="small muted">Only record with the caller's consent. If you're recording with Plaud instead, add the recording later under Recordings.</p>
+      <p class="small muted">Only record with the caller's consent. If you record with Fathom or Plaud instead, add it later under Recordings. Same day: post the summary in #clearpath-support and send the follow-up email.</p>
       <datalist id="dlContacts3">${S.contacts.map(x => `<option value="${esc(x.name)}">`).join('')}</datalist>
       <div class="modal-foot">
         <button type="button" class="btn" id="lcCancel">Discard</button>
@@ -444,14 +552,15 @@ function liveCall() {
       const andTask = e.submitter && e.submitter.name === 'andTask';
       const o = formObj(e.target);
       const blob = await stopRec();
-      const conv = await DB.put('conversations', { customer: o.customer, channel: 'Phone call', direction: o.direction, subject: o.subject, category: o.category, summary: o.summary, notes: o.phone ? `Phone/company: ${o.phone}` : '', at: new Date(started).toISOString(), duration: Math.round((Date.now() - started) / 1000), taskIds: [] });
-      if (o.customer) { await ensureContact(o.customer); if (o.phone) { const ct = (await DB.all('contacts')).find(c => c.name.toLowerCase() === o.customer.toLowerCase()); if (ct && !ct.phone) await DB.put('contacts', { ...ct, phone: o.phone }); } }
+      const conv = await DB.put('conversations', { customer: o.customer, channel: 'Phone call', direction: o.direction, subject: o.subject, category: o.category, summary: o.summary, notes: o.phone ? `Company / email: ${o.phone}` : '', found: o.found, fixed: o.fixed, open: o.open, nextOwner: o.nextOwner, verified: !!o.verified, consent: !!o.consent, at: new Date(started).toISOString(), duration: Math.round((Date.now() - started) / 1000), taskIds: [] });
+      if (o.customer) await ensureContact(o.customer);
       if (blob) {
         const r = await DB.put('recordings', { title: `Call with ${o.customer || 'caller'} — ${fmtDT(new Date(started).toISOString())}`, source: 'In-app recording', at: new Date(started).toISOString(), customer: o.customer, conversationId: conv.id, duration: Math.round((Date.now() - recStart) / 1000), hasAudio: true, audioDevice: await DB.deviceId(), mime: blob.type, taskIds: [] });
         await DB.blobPut(r.id, blob);
       }
       closeModal(); toast('Call logged');
-      if (andTask) taskForm(null, { title: o.subject, customer: o.customer, channel: 'Phone call', category: o.category, details: o.summary, conversationId: conv.id });
+      if (andTask) taskForm(null, { title: o.subject, customer: o.customer, channel: 'Phone call', category: o.category, details: [o.summary, o.open && `Still open: ${o.open}`].filter(Boolean).join('\n'), owner: o.nextOwner, conversationId: conv.id });
+      else if (o.found || o.fixed || o.open) { copy(callSummary(conv)); toast('Call logged. Summary copied for #clearpath-support', 4000); }
     };
     return () => { clearInterval(tick); if (rec && rec.state === 'recording') { rec.stop(); stream && stream.getTracks().forEach(t => t.stop()); } };
   });
@@ -658,7 +767,7 @@ function viewContacts(v) {
   const list = S.contacts.filter(c => !q || JSON.stringify(c).toLowerCase().includes(q)).sort((a, b) => a.name.localeCompare(b.name));
   const cnt = name => { const n = name.toLowerCase(); return { t: S.tasks.filter(t => (t.customer || '').toLowerCase() === n).length, c: S.conversations.filter(c => (c.customer || '').toLowerCase() === n).length }; };
   v.innerHTML = `<div class="filters"><button class="btn primary" id="newCt">＋ Add customer</button><input id="ctQ" type="search" placeholder="Filter…" value="${esc(viewState.cq || '')}"><span class="spacer"></span><button class="btn" id="expCt">Export to CSV</button></div>
-    ${listOrEmpty(list, c => { const n = cnt(c.name); return `<div class="item" data-contact="${c.id}"><div><div class="t">${esc(c.name)}</div><div class="meta">${c.company ? `<span>🏢 ${esc(c.company)}</span>` : ''}${c.email ? `<span>${esc(c.email)}</span>` : ''}${c.phone ? `<span>${esc(c.phone)}</span>` : ''}</div></div><div class="side small muted"><span>${n.t} tasks</span><span>${n.c} conversations</span></div></div>`; }, 'Customers are added automatically when you log a task or conversation.')}`;
+    ${listOrEmpty(list, c => { const n = cnt(c.name); return `<div class="item" data-contact="${c.id}"><div><div class="t">${esc(c.name)}</div><div class="meta">${c.company ? `<span>🏢 ${esc(c.company)}</span>` : ''}${c.setup && c.setup !== 'Not checked yet' ? `<span class="pill cat">${esc(c.setup)}</span>` : ''}${c.email ? `<span>${esc(c.email)}</span>` : ''}${c.phone ? `<span>${esc(c.phone)}</span>` : ''}</div></div><div class="side small muted"><span>${n.t} tasks</span><span>${n.c} conversations</span></div></div>`; }, 'Customers are added automatically when you log a task or conversation.')}`;
   $('#newCt', v).onclick = () => contactForm();
   $('#ctQ', v).oninput = debounce(e => { viewState.cq = $('#ctQ').value; viewContacts(v); const i = $('#ctQ'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }, 250);
   $('#expCt', v).onclick = () => exportCSV('contacts', list);
@@ -673,6 +782,7 @@ function contactForm(c) {
     <div class="modal-head"><h2>${isNew ? 'Add customer' : esc(c.name)}</h2><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>
     <div class="grid2"><div class="field"><label>Name</label><input name="name" required value="${esc(c.name)}" autofocus></div><div class="field"><label>Company</label><input name="company" value="${esc(c.company)}"></div></div>
     <div class="grid2"><div class="field"><label>Email</label><input name="email" type="email" value="${esc(c.email)}"></div><div class="field"><label>Phone</label><input name="phone" value="${esc(c.phone)}"></div></div>
+    <div class="grid2"><div class="field"><label>HighLevel setup</label><select name="setup">${opts(PLAYBOOK.setups, c.setup || 'Not checked yet')}</select></div><div class="field"><label>Plan</label><select name="plan">${opts(PLAYBOOK.plans, c.plan || 'Unknown')}</select></div></div>
     <div class="field"><label>Notes (plan, setup, preferences)</label><textarea name="notes">${esc(c.notes)}</textarea></div>
     ${tasks.length ? `<h3>Tasks</h3><div class="list boxed">${tasks.map(taskItem).join('')}</div>` : ''}
     ${convs.length ? `<h3 style="margin-top:12px">Conversations</h3><div class="list boxed">${convs.map(convItem).join('')}</div>` : ''}
@@ -688,22 +798,24 @@ function contactForm(c) {
 function viewTemplates(v) {
   const list = [...S.templates].sort((a, b) => (a.category || '').localeCompare(b.category || '') || a.title.localeCompare(b.title));
   v.innerHTML = `<div class="filters"><button class="btn primary" id="newTpl">＋ New template</button><span class="spacer"></span><button class="btn" id="expTpl">Export to CSV</button></div>
-    <p class="muted small">Saved answers for common questions. Use {name} where the customer's name goes. Once you share the SOP sheet, I'll turn its answers into templates.</p>
-    ${list.length ? list.map(t => `<div class="card"><div class="row"><h3 style="flex:1;margin:0">${esc(t.title)}</h3>${t.category ? `<span class="pill cat">${esc(t.category)}</span>` : ''}</div><pre class="digest" style="max-height:140px">${esc(t.body)}</pre><div class="row"><button class="btn small" data-tcopy="${t.id}">Copy</button><button class="btn small" data-tmail="${t.id}">Open in email</button><button class="btn small" data-tedit="${t.id}">Edit</button></div></div>`).join('') : '<div class="empty">No templates yet.</div>'}`;
+    <p class="muted small">Written the playbook's way: "Hey [first name]," on its own line, 2 to 4 short paragraphs, one clear next step, no jargon or fluff. Fill in the {curly} parts. {my name} becomes your sign-off (set it under Owners &amp; categories). Nothing goes to a customer until the exact text is approved.</p>
+    ${list.length ? list.map(t => `<div class="card"><div class="row"><h3 style="flex:1;margin:0">${esc(t.title)}</h3>${t.category ? `<span class="pill cat">${esc(t.category)}</span>` : ''}</div><pre class="digest" style="max-height:140px">${esc(fillTemplate(t.body))}</pre>${tplIssues(t.body).length ? `<p class="small due-today">Check: ${esc(tplIssues(t.body).join(' · '))}</p>` : ''}<div class="row"><button class="btn small" data-tcopy="${t.id}">Copy</button><button class="btn small" data-tmail="${t.id}">Open in email</button><button class="btn small" data-tedit="${t.id}">Edit</button></div></div>`).join('') : '<div class="empty">No templates yet.</div>'}`;
   const get = id => S.templates.find(t => t.id === id);
   $('#newTpl', v).onclick = () => templateForm();
   $('#expTpl', v).onclick = () => exportCSV('templates', list);
-  $$('[data-tcopy]', v).forEach(b => b.onclick = () => copy(get(b.dataset.tcopy).body));
-  $$('[data-tmail]', v).forEach(b => b.onclick = () => { const t = get(b.dataset.tmail); location.href = `mailto:?subject=${encodeURIComponent(t.subject || t.title)}&body=${encodeURIComponent(t.body)}`; });
+  $$('[data-tcopy]', v).forEach(b => b.onclick = () => copy(fillTemplate(get(b.dataset.tcopy).body)));
+  $$('[data-tmail]', v).forEach(b => b.onclick = () => { const t = get(b.dataset.tmail); location.href = `mailto:?subject=${encodeURIComponent(t.subject || t.title)}&body=${encodeURIComponent(fillTemplate(t.body))}`; });
   $$('[data-tedit]', v).forEach(b => b.onclick = () => templateForm(get(b.dataset.tedit)));
 }
 function templateForm(t) {
   const isNew = !t; t = t || {};
   openModal(`<form id="tplf"><div class="modal-head"><h2>${isNew ? 'New template' : 'Edit template'}</h2><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>
-    <div class="grid2"><div class="field"><label>Title</label><input name="title" required value="${esc(t.title)}" autofocus></div><div class="field"><label>Category</label><select name="category">${opts(catNames(), t.category, '—')}</select></div></div>
+    <div class="grid2"><div class="field"><label>Title</label><input name="title" required value="${esc(t.title)}" autofocus></div><div class="field"><label>Category</label><select name="category"><option value="">—</option>${catGroups(t.category)}</select></div></div>
     <div class="field"><label>Email subject (optional)</label><input name="subject" value="${esc(t.subject)}"></div>
-    <div class="field"><label>Reply text</label><textarea name="body" style="min-height:200px" required>${esc(t.body)}</textarea></div>
+    <div class="field"><label>Reply text</label><textarea name="body" id="tplBody" style="min-height:200px" required>${esc(t.body || 'Hey {first name},\n\n\n\n{my name}')}</textarea><div class="suggest" id="tplStyle"></div></div>
     <div class="modal-foot">${!isNew ? '<button type="button" class="btn danger" id="tplDel">Delete</button>' : ''}<span class="spacer"></span><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">Save</button></div></form>`, root => {
+    const chk = () => { const s = tplIssues($('#tplBody', root).value); $('#tplStyle', root).innerHTML = s.length ? `<span class="due-today">Check: ${esc(s.join(' · '))}</span>` : ''; };
+    $('#tplBody', root).oninput = debounce(chk, 300); chk();
     $('#tplf', root).onsubmit = async e => { e.preventDefault(); await DB.put('templates', { ...t, ...formObj(e.target) }); closeModal(); toast('Saved'); };
     if (!isNew) $('#tplDel', root).onclick = async () => { if (confirmInline($('#tplDel', root))) { await DB.remove('templates', t.id); closeModal(); } };
   });
@@ -729,14 +841,14 @@ async function viewDigest(v) {
     const now = new Date();
     const since = r === 'today' ? new Date(today() + 'T00:00:00') : r === '24h' ? new Date(now - 864e5) : r === '7d' ? new Date(now - 7 * 864e5) : new Date(last || today() + 'T00:00:00');
     const s = since.toISOString();
-    const mine = t => !owner || t.owner === owner;
+    const mine = t => !owner || t.owner === owner || t.owner2 === owner;
     const newTasks = S.tasks.filter(t => t.createdAt >= s && mine(t));
     const doneTasks = S.tasks.filter(t => t.doneAt && t.doneAt >= s && mine(t));
     const open = S.tasks.filter(t => t.status !== 'Done' && mine(t)).sort(byDue);
     const convs = S.conversations.filter(c => (c.at || c.createdAt) >= s);
     const fb = S.tasks.filter(t => t.status !== 'Done' && ['Problem / bug', 'Feature request'].includes(t.kind) && (t.votes || 1) > 1 && mine(t)).sort((a, b) => b.votes - a.votes).slice(0, 5);
     const line = t => `  • ${t.title}${t.customer ? ` — ${t.customer}` : ''}${t.category ? ` [${t.category}]` : ''}${t.priority === 'Urgent' || t.priority === 'High' ? ` (${t.priority.toUpperCase()})` : ''}${t.followUp ? `\n      Next: ${t.followUp}${t.followUpDue ? ' by ' + fmtD(t.followUpDue) : ''}` : ''}`;
-    const byOwner = list => { const g = {}; for (const t of list) (g[t.owner || 'Unassigned'] ||= []).push(t); return Object.entries(g).map(([o, ts]) => `${o} (${ts.length})\n${ts.map(line).join('\n')}`).join('\n\n'); };
+    const byOwner = list => { const g = {}; for (const t of list) { (g[t.owner || 'Unassigned'] ||= []).push(t); if (t.owner2) (g[t.owner2] ||= []).push(t); } return Object.entries(g).map(([o, ts]) => `${o} (${ts.length})\n${ts.map(line).join('\n')}`).join('\n\n'); };
     const part = h < 12 ? 'Morning' : 'Evening';
     const due = open.filter(t => dueClass(t));
     const text = [
@@ -768,11 +880,11 @@ async function viewDigest(v) {
 // ---------- CSV ----------
 const CSV_SPEC = {
   tasks: { label: 'Tasks', cols: [
-    ['id', 'ID'], ['createdAt', 'Created'], ['title', 'Request', ['task', 'subject', 'request', 'title', 'summary', 'issue']], ['customer', 'Customer', ['client', 'name', 'customer name', 'company']], ['channel', 'Channel', ['source', 'via']], ['category', 'Category'], ['kind', 'Type', ['type', 'kind']], ['priority', 'Priority'], ['owner', 'Owner', ['assigned to', 'assignee', 'routed to', 'owner']], ['status', 'Status'], ['followUp', 'Follow-up action', ['follow up', 'followup', 'next step', 'action']], ['followUpDue', 'Follow-up due', ['due', 'due date', 'follow-up date']], ['votes', 'Times asked', ['votes', 'count']], ['details', 'Details', ['description', 'notes', 'body']], ['history', 'History', null, t => (t.history || []).map(h => `${h.at}: ${h.text}`).join(' | ')], ['updatedAt', 'Updated']] },
+    ['id', 'ID'], ['createdAt', 'Created'], ['title', 'Request', ['task', 'subject', 'request', 'title', 'summary', 'issue']], ['customer', 'Customer', ['client', 'name', 'customer name', 'company']], ['channel', 'Channel', ['source', 'via']], ['category', 'Category'], ['kind', 'Type', ['type', 'kind']], ['priority', 'Priority'], ['owner', 'Owner', ['assigned to', 'assignee', 'routed to', 'owner']], ['owner2', 'Also tag'], ['setup', 'HighLevel setup', ['setup']], ['plan', 'Plan'], ['status', 'Status'], ['followUp', 'Follow-up action', ['follow up', 'followup', 'next step', 'action']], ['followUpDue', 'Follow-up due', ['due', 'due date', 'follow-up date']], ['votes', 'Times asked', ['votes', 'count']], ['details', 'Details', ['description', 'notes', 'body']], ['reply', 'Reply draft'], ['history', 'History', null, t => (t.history || []).map(h => `${h.at}: ${h.text}`).join(' | ')], ['updatedAt', 'Updated']] },
   conversations: { label: 'Conversations', cols: [
-    ['id', 'ID'], ['at', 'When', ['date', 'time', 'datetime', 'timestamp']], ['customer', 'Customer', ['name', 'client', 'from', 'caller']], ['channel', 'Channel', ['type', 'source']], ['direction', 'Direction'], ['subject', 'Subject'], ['category', 'Category'], ['duration', 'Duration (sec)', ['duration', 'seconds']], ['summary', 'Summary', ['body', 'message', 'description']], ['notes', 'Notes'], ['updatedAt', 'Updated']] },
+    ['id', 'ID'], ['at', 'When', ['date', 'time', 'datetime', 'timestamp']], ['customer', 'Customer', ['name', 'client', 'from', 'caller']], ['channel', 'Channel', ['type', 'source']], ['direction', 'Direction'], ['subject', 'Subject'], ['category', 'Category'], ['duration', 'Duration (sec)', ['duration', 'seconds']], ['summary', 'Summary', ['body', 'message', 'description']], ['notes', 'Notes'], ['found', 'Found'], ['fixed', 'Fixed'], ['open', 'Still open'], ['nextOwner', 'Next step owner'], ['updatedAt', 'Updated']] },
   contacts: { label: 'Customers', cols: [
-    ['id', 'ID'], ['name', 'Name', ['full name', 'customer', 'contact']], ['company', 'Company', ['business', 'organization']], ['email', 'Email', ['e-mail', 'email address']], ['phone', 'Phone', ['phone number', 'mobile', 'cell']], ['notes', 'Notes'], ['updatedAt', 'Updated']] },
+    ['id', 'ID'], ['name', 'Name', ['full name', 'customer', 'contact']], ['company', 'Company', ['business', 'organization']], ['email', 'Email', ['e-mail', 'email address']], ['phone', 'Phone', ['phone number', 'mobile', 'cell']], ['setup', 'HighLevel setup', ['setup']], ['plan', 'Plan'], ['notes', 'Notes'], ['updatedAt', 'Updated']] },
   recordings: { label: 'Recordings', cols: [
     ['id', 'ID'], ['at', 'When', ['date', 'created', 'start time']], ['title', 'Title', ['name', 'file name']], ['source', 'Source'], ['customer', 'Customer'], ['link', 'Link', ['url']], ['duration', 'Duration (sec)', ['duration']], ['summary', 'Summary'], ['transcript', 'Transcript', ['text']], ['updatedAt', 'Updated']] },
   templates: { label: 'Reply templates', cols: [['id', 'ID'], ['title', 'Title', ['name']], ['category', 'Category'], ['subject', 'Subject'], ['body', 'Reply text', ['body', 'text', 'answer', 'response']]] },
@@ -966,12 +1078,17 @@ async function viewData(v) {
   $('#recvSync', v).onclick = async () => { const f = await pickFile('.json,application/json'); if (f) syncFromFile(f); };
   $$('[data-exp]', v).forEach(b => b.onclick = () => exportCSV(b.dataset.exp));
   $$('[data-imp]', v).forEach(b => b.onclick = () => importCSV(b.dataset.imp));
-  $('#wipe', v).onclick = async () => { if (!confirmInline($('#wipe', v))) return; for (const s of DB.STORES) await DB.clearStore(s); await DB.meta('seeded', false); await DB.meta('syncLog', {}); await seed(); await reload(); toast('All data erased'); };
+  $('#wipe', v).onclick = async () => { if (!confirmInline($('#wipe', v))) return; for (const s of DB.STORES) await DB.clearStore(s); await DB.meta('seedVersion', 0); await DB.meta('syncLog', {}); await seed(); await reload(); toast('All data erased'); };
 }
 
 // ---------- Settings: owners & categories ----------
 function viewSettings(v) {
+  const groups = {};
+  for (const c of S.categories) (groups[c.group || 'Other'] ||= []).push(c);
   v.innerHTML = `
+    <div class="card"><h2>You</h2><div class="row"><label style="margin:0">Sign-off name for replies</label><input id="signoff" value="${esc(mySignoff)}" placeholder="Your first name" style="max-width:220px"><button class="btn" id="signSave">Save</button></div></div>
+    <div class="card"><h2>ClearPath Support Playbook</h2><p class="small muted">Owners, categories, routes, what-to-collect lists and reply templates come from the playbook (Draft v2, Dec 19). If Jacob and Austin change who owns what, edit it here or on the routing board.</p>
+      <div class="row"><button class="btn" id="pbAdd">Add anything missing from the playbook</button><button class="btn" id="pbBoard">Reset routing board to the playbook layout</button></div></div>
     <div class="grid2">
       <div class="card"><div class="row"><h2 style="flex:1">Owners</h2><button class="btn primary small" id="addOwner">＋ Add owner</button></div>
         <p class="small muted">The people requests get routed to, and what each one handles.</p>
@@ -979,13 +1096,16 @@ function viewSettings(v) {
       </div>
       <div class="card"><div class="row"><h2 style="flex:1">Request categories</h2></div>
         <p class="small muted">Used to sort requests and to route them. Rename or remove any of these.</p>
-        <div class="chips" id="cats">${S.categories.map(c => `<span class="chip">${esc(c.name)}<button title="Rename" data-rc="${c.id}">✎</button><button title="Remove" data-dc="${c.id}">✕</button></span>`).join('')}</div>
+        ${Object.entries(groups).map(([g, cs]) => `<h3 style="margin-top:10px">${esc(g)}</h3><div class="chips">${cs.map(c => `<span class="chip" title="${esc((c.owners || []).join(' + '))}">${esc(c.name)}${(c.owners || []).length ? ` <span class="muted small">→ ${esc(c.owners.join(' + '))}</span>` : ''}<button title="Rename" data-rc="${c.id}">✎</button><button title="Remove" data-dc="${c.id}">✕</button></span>`).join('')}</div>`).join('')}
         <form class="row" id="addCat" style="margin-top:10px"><input name="name" placeholder="New category" style="flex:1"><button class="btn">Add</button></form>
       </div>
     </div>`;
   $('#addOwner', v).onclick = () => ownerForm();
+  $('#signSave', v).onclick = async () => { mySignoff = $('#signoff').value.trim(); await DB.meta('signoff', mySignoff); toast('Saved'); };
+  $('#pbAdd', v).onclick = async () => { const n = await applyPlaybook(); toast(n ? `Added ${n} items from the playbook` : 'Everything from the playbook is already here'); };
+  $('#pbBoard', v).onclick = async () => { if (!confirmInline($('#pbBoard', v))) return; await applyPlaybook({ replaceBoard: true }); toast('Routing board reset'); };
   $$('[data-eo]', v).forEach(b => b.onclick = () => ownerForm(S.owners.find(o => o.id === b.dataset.eo)));
-  $('#addCat', v).onsubmit = async e => { e.preventDefault(); const n = e.target.name.value.trim(); if (!n || catNames().some(c => c.toLowerCase() === n.toLowerCase())) return; await DB.put('categories', { name: n, order: S.categories.length }); };
+  $('#addCat', v).onsubmit = async e => { e.preventDefault(); const n = e.target.name.value.trim(); if (!n || catNames().some(c => c.toLowerCase() === n.toLowerCase())) return; await DB.put('categories', { name: n, order: S.categories.length, group: 'Other', owners: [] }); };
   $$('[data-dc]', v).forEach(b => b.onclick = async () => { if (confirmInline(b)) await DB.remove('categories', b.dataset.dc); });
   $$('[data-rc]', v).forEach(b => b.onclick = () => {
     const c = S.categories.find(x => x.id === b.dataset.rc);
@@ -1007,6 +1127,8 @@ async function renameEverywhere(field, oldName, newName) {
     for (const tp of S.templates) if (tp.category === oldName) await DB.put('templates', { ...tp, category: newName });
     for (const o of S.owners) if ((o.handles || []).includes(oldName)) await DB.put('owners', { ...o, handles: o.handles.map(h => h === oldName ? newName : h) });
   }
+  if (field === 'owner') for (const c of S.categories) if ((c.owners || []).includes(oldName)) await DB.put('categories', { ...c, owners: c.owners.map(o => o === oldName ? newName : o) });
+  if (field === 'owner') for (const t of S.tasks) if (t.owner2 === oldName) await DB.put('tasks', { ...t, owner2: newName });
   const type = field === 'category' ? 'request' : 'owner';
   const b = structuredClone(S.board); let hit = false;
   for (const n of b.nodes) if (n.type === type && n.label === oldName) { n.label = newName; hit = true; }
@@ -1066,14 +1188,50 @@ async function renderBanner() {
 window.addEventListener('online', renderBanner); window.addEventListener('offline', renderBanner);
 
 // ---------- startup ----------
-async function seed() {
-  if (await DB.meta('seeded')) return;
-  // Fixed ids and an old timestamp so both devices' starter data merges instead of doubling up.
-  const base = { createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', device: 'seed' };
-  for (const [i, name] of DEFAULT_CATEGORIES.entries()) { const id = 'cat-' + slug(name); if (!(await DB.get('categories', id))) await DB.putRaw('categories', { ...base, id, name, order: i }); }
-  if (!(await DB.get('templates', 'tpl-ack'))) await DB.putRaw('templates', { ...base, id: 'tpl-ack', title: 'Got your message', category: 'Other', subject: 'We received your request', body: 'Hi {name},\n\nThanks for reaching out to ClearPath support. I\'ve got your request and passed it to the right person on our team. I\'ll follow up with you by {day} with an update.\n\nThanks,\n' });
+// Starter data from the ClearPath Support Playbook. Fixed ids and the playbook's date as the
+// timestamp, so the laptop and the phone end up with one copy each instead of two.
+const PB_STAMP = '2026-12-19T12:00:00.000Z';
+async function applyPlaybook({ replaceBoard = false } = {}) {
+  const base = { createdAt: PB_STAMP, updatedAt: PB_STAMP, device: 'playbook' };
+  let added = 0;
+  const owners = await DB.all('owners');
+  for (const o of PLAYBOOK.owners) {
+    if ((await DB.get('owners', o.id)) || owners.some(x => x.name.toLowerCase() === o.name.toLowerCase())) continue;
+    const handles = PLAYBOOK.categories.filter(c => c.owners[0] === o.name).map(c => c.name);
+    await DB.putRaw('owners', { ...base, ...o, handles }); added++;
+  }
+  const cats = await DB.all('categories');
+  for (const [i, c] of PLAYBOOK.categories.entries()) {
+    const id = 'cat-' + slug(c.name);
+    if ((await DB.get('categories', id)) || cats.some(x => x.name.toLowerCase() === c.name.toLowerCase())) continue;
+    await DB.putRaw('categories', { ...base, id, order: i, ...c }); added++;
+  }
+  for (const t of PLAYBOOK.templates) {
+    const cur = await DB.get('templates', t.id);
+    // Replace the old generic starter template; keep anything the user edited.
+    if (cur && !(cur.device === 'seed')) continue;
+    await DB.putRaw('templates', { ...base, ...t }); added++;
+  }
+  // Remove the generic starter categories from v1 if nothing uses them.
+  const tasks = await DB.all('tasks'), convs = await DB.all('conversations');
+  for (const name of OLD_DEFAULT_CATEGORIES) {
+    const cur = await DB.get('categories', 'cat-' + slug(name));
+    if (!cur || cur.deleted || cur.device !== 'seed') continue;
+    if (tasks.some(t => t.category === name) || convs.some(c => c.category === name)) continue;
+    await DB.putRaw('categories', { id: cur.id, name, createdAt: cur.createdAt, updatedAt: PB_STAMP, device: 'playbook', deleted: true });
+  }
+  const board = await DB.get('board', 'main');
+  if (replaceBoard || !board || !(board.nodes || []).length) {
+    await DB.putRaw('board', { ...structuredClone(PLAYBOOK.board), createdAt: PB_STAMP, updatedAt: replaceBoard ? new Date().toISOString() : PB_STAMP, device: replaceBoard ? await DB.deviceId() : 'playbook' });
+    added++;
+  }
   DB.changed();
-  await DB.meta('seeded', true);
+  return added;
+}
+async function seed() {
+  if (((await DB.meta('seedVersion')) || 0) >= PLAYBOOK.version) return;
+  await applyPlaybook();
+  await DB.meta('seedVersion', PLAYBOOK.version);
 }
 let reloading = false, again = false;
 async function reload() {
@@ -1086,6 +1244,7 @@ DB.onChange(debounce(() => { reload(); autoBackup(); }, 60));
 
 (async () => {
   await seed();
+  mySignoff = (await DB.meta('signoff')) || '';
   if (!(await DB.meta('deviceName'))) await DB.meta('deviceName', /Android/i.test(navigator.userAgent) ? 'Phone' : 'Laptop');
   await load();
   go();

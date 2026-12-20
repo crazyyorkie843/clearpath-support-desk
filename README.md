@@ -14,6 +14,12 @@ keeps all data on the device, and works with no signal.
 - **Customers**, **Reply templates**, **Owner digest** (morning/evening summary to copy or email).
 - **Backup, sync & CSV**: automatic backups to a folder (Linux Chrome/Chromium), backup files, laptop ↔ phone sync with conflict choice, CSV import/export for every list.
 
+## Set up from the ClearPath Support Playbook
+The app ships with the playbook (Draft v2, Dec 19 2026) built in: Jacob (Sales & Marketing, billing, legal) and
+Austin (Operations) plus the Rise contacts, 20 request categories with what to collect for each, a routing board,
+and 10 reply templates written in the playbook's style. Tasks warn when text looks like a password, card number,
+bank detail or EIN, and reply drafts are checked for the playbook's banned jargon and fluff.
+
 ## Install
 **Linux:** run `./start-linux.sh`, open http://localhost:8765 in Chrome or Chromium, and click the install icon in the address bar.
 **Android:** open the hosted HTTPS address in Chrome and choose "Add to Home screen" / "Install app".
