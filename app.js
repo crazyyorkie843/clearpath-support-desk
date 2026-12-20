@@ -83,7 +83,7 @@ const VIEWS = {
   contacts: { title: 'Customers', icon: '👥' },
   templates: { title: 'Reply templates', icon: '✉️' },
   digest: { title: 'Owner digest', icon: '📰' },
-  data: { title: 'Backup, sync & CSV', icon: '💾' },
+  data: { title: 'Lock, backup & sync', icon: '🔒' },
   settings: { title: 'Owners & categories', icon: '⚙️' }
 };
 let current = 'today';
@@ -1006,8 +1006,15 @@ async function syncFromFile(file) {
   let snap;
   try { snap = JSON.parse(await file.text()); } catch { toast('That file is not a valid backup'); return; }
   try {
-    const res = await DB.merge(snap);
+    const need = DB.needsSecret(snap);
+    let theirKey;
+    if (need) {
+      theirKey = await askFileSecret(snap, need.join);
+      if (!theirKey) return;
+    }
+    const res = await DB.merge(snap, { theirKey });
     await reload();
+    if (need && need.join) { toast('This device now uses the same lock as ' + (snap.deviceName || 'your other device'), 5000); renderLockBtn(); }
     if (res.conflicts.length) return showConflicts(res, snap);
     toast(`Synced: ${res.added} new, ${res.updated} updated`, 4000);
   } catch (e) { toast(e.message, 5000); }
@@ -1037,7 +1044,16 @@ async function viewData(v) {
   const names = (await DB.meta('deviceNames')) || {};
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
   const est = navigator.storage && navigator.storage.estimate ? await navigator.storage.estimate() : null;
+  const vault = DB.vault();
   v.innerHTML = `
+    <div class="card"><h2>🔒 Lock & encryption</h2>
+      ${vault ? `<p class="small">✅ <b>On.</b> Everything on this device is encrypted, and so are your backup and sync files. You need your passphrase (or recovery key) to open the app or a backup.</p>
+        <div class="row"><label style="margin:0">Lock automatically after</label><select id="autoLock" style="width:auto">${[[5, '5 minutes'], [10, '10 minutes'], [30, '30 minutes'], [60, '1 hour'], [0, 'Never (only when I close the app)']].map(([m, l]) => `<option value="${m}" ${m === autoLockMin ? 'selected' : ''}>${l}</option>`).join('')}</select> <span class="small muted">of not using it</span></div>
+        <div class="row" style="margin-top:10px"><button class="btn primary" id="lockNow">Lock now</button><button class="btn" id="chgPass">Change passphrase</button><button class="btn" id="newRc">Make a new recovery key</button><button class="btn danger" id="lockOff">Turn off</button></div>`
+      : `<p class="small">⚠️ <b>Off.</b> Anyone who can open this device or get one of your backup files can read your notes. Turn on the lock to require a passphrase and encrypt everything, including backup and sync files.</p>
+        <button class="btn primary" id="lockOn">Turn on lock & encryption</button>`}
+      <p class="small muted">CSV exports are plain spreadsheets and are never encrypted. Delete them once you've used them.</p>
+    </div>
     <div class="card"><h2>This device</h2>
       <div class="row"><input id="devName" value="${esc(devName)}" placeholder="e.g. Laptop or Phone" style="max-width:260px"><button class="btn" id="devSave">Save name</button></div>
       <p class="small muted">The name shows up in sync and backup file names so you can tell the devices apart.
@@ -1050,7 +1066,7 @@ async function viewData(v) {
         <div class="row">${dir && perm !== 'granted' ? '<button class="btn primary" id="reFolder">Reconnect backup folder</button>' : ''}<button class="btn ${dir ? '' : 'primary'}" id="pickFolder">${dir ? 'Change folder' : 'Choose backup folder'}</button>${dir ? '<button class="btn" id="nowFolder">Back up now</button>' : ''}</div>`
         : '<p class="small">On this device, backups are saved to your Downloads folder. Point Google Drive, Syncthing or your file manager at that folder to keep a copy off the phone.</p>'}
       <div class="row" style="margin-top:10px"><button class="btn" id="dlBackup">Download a backup file</button><button class="btn" id="restore">Restore / merge from a backup</button></div>
-      <p class="small muted">Restoring merges: nothing on this device is deleted, and the newest version of each item wins. Audio files are not inside backups; keep those in your recordings folder or Plaud.</p>
+      <p class="small muted">Restoring merges: nothing on this device is deleted, and the newest version of each item wins. Audio files are not inside backups; keep those in your recordings folder or Plaud. ${vault ? 'Backup files are encrypted.' : '<b>Backup files are not encrypted until you turn on the lock.</b>'}</p>
     </div>
     <div class="card"><h2>Sync between laptop and phone</h2>
       <ol class="small">
@@ -1067,6 +1083,13 @@ async function viewData(v) {
       <p class="small muted">Imports match columns by name (for example "Assigned to" → Owner, "Due date" → Follow-up due) and let you fix the match before importing. Opens in Excel, LibreOffice and Google Sheets.</p>
     </div>
     <div class="card"><h2>Danger zone</h2><button class="btn danger" id="wipe">Erase all data on this device</button> <span class="small muted">Download a backup first. This does not touch your other device.</span></div>`;
+  if (vault) {
+    $('#autoLock', v).onchange = async e => { autoLockMin = +e.target.value; await DB.meta('autoLockMin', autoLockMin); toast('Saved'); };
+    $('#lockNow', v).onclick = () => lockNow();
+    $('#chgPass', v).onclick = () => changePassFlow();
+    $('#newRc', v).onclick = () => newRecoveryFlow();
+    $('#lockOff', v).onclick = () => disableLockFlow();
+  } else $('#lockOn', v).onclick = () => enableLockFlow();
   $('#devSave', v).onclick = async () => { await DB.meta('deviceName', $('#devName').value.trim()); toast('Saved'); };
   const pe = $('#persist', v); if (pe) pe.onclick = async () => { const ok = await navigator.storage.persist(); toast(ok ? 'Storage protected' : 'The browser said no; installing the app usually allows it'); viewData(v); };
   const pf = $('#pickFolder', v); if (pf) pf.onclick = chooseBackupFolder;
@@ -1078,7 +1101,7 @@ async function viewData(v) {
   $('#recvSync', v).onclick = async () => { const f = await pickFile('.json,application/json'); if (f) syncFromFile(f); };
   $$('[data-exp]', v).forEach(b => b.onclick = () => exportCSV(b.dataset.exp));
   $$('[data-imp]', v).forEach(b => b.onclick = () => importCSV(b.dataset.imp));
-  $('#wipe', v).onclick = async () => { if (!confirmInline($('#wipe', v))) return; for (const s of DB.STORES) await DB.clearStore(s); await DB.meta('seedVersion', 0); await DB.meta('syncLog', {}); await seed(); await reload(); toast('All data erased'); };
+  $('#wipe', v).onclick = async () => { if (!confirmInline($('#wipe', v))) return; for (const s of DB.STORES) await DB.clearStore(s); await DB.metaDel('vault'); await DB.loadVault(); DB.lock(); await DB.meta('seedVersion', 0); await DB.meta('syncLog', {}); await seed(); await reload(); toast('All data erased'); };
 }
 
 // ---------- Settings: owners & categories ----------
@@ -1187,6 +1210,175 @@ async function renderBanner() {
 }
 window.addEventListener('online', renderBanner); window.addEventListener('offline', renderBanner);
 
+// ---------- lock screen, auto-lock, security flows ----------
+let autoLockMin = 10, lastActivity = Date.now(), hiddenAt = 0;
+['pointerdown', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { lastActivity = Date.now(); }, { passive: true, capture: true }));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (DB.vault() && !DB.isLocked() && autoLockMin && hiddenAt && Date.now() - hiddenAt > autoLockMin * 60000) lockNow();
+});
+setInterval(() => { if (DB.vault() && !DB.isLocked() && autoLockMin && Date.now() - lastActivity > autoLockMin * 60000) lockNow(); }, 15000);
+
+function renderLockBtn() {
+  const f = $('.top-actions'); let b = $('#navLock');
+  if (DB.vault() && !b) { b = document.createElement('button'); b.id = 'navLock'; b.className = 'btn'; b.title = 'Lock now'; b.innerHTML = '🔒 <span class="hide-sm">Lock</span>'; b.onclick = () => lockNow(); f.insertBefore(b, $('#callBtn')); }
+  if (!DB.vault() && b) b.remove();
+}
+function lockNow() {
+  if (!DB.vault()) return;
+  if (typeof modalClose === 'function') try { modalClose(); } catch {}
+  modalClose = null; $('#modal').hidden = true; $('#modalBody').innerHTML = '';
+  DB.lock();
+  for (const k of Object.keys(S)) S[k] = Array.isArray(S[k]) ? [] : null;
+  $('#view').innerHTML = ''; $('#navlinks').innerHTML = '';
+  showLock();
+}
+function strengthNote(p) {
+  if (!p) return '';
+  if (p.length < 10) return 'Too short: use at least 10 characters.';
+  const words = p.trim().split(/\s+/).length;
+  if (words >= 4 || p.length >= 16) return 'Strong.';
+  return 'OK. Four random words (like "maple tractor river 42") is easier to remember and stronger.';
+}
+function showLock(mode = 'pass') {
+  document.body.classList.add('locked');
+  const L = $('#lock'); L.hidden = false;
+  if (mode === 'pass') {
+    L.innerHTML = `<form class="lock-card" id="lockForm"><img src="icons/icon.svg" alt="" width="56" height="56"><h2>Support Desk is locked</h2>
+      <input type="password" id="lockPass" placeholder="Passphrase" autocomplete="current-password" autofocus>
+      <button class="btn primary" style="width:100%" id="lockGo">Unlock</button><p class="small overdue" id="lockErr"></p>
+      <button type="button" class="btn ghost small" id="lockForgot">Forgot your passphrase? Use your recovery key</button></form>`;
+    $('#lockPass').focus();
+    $('#lockForm').onsubmit = async e => {
+      e.preventDefault(); $('#lockGo').disabled = true; $('#lockGo').textContent = 'Unlocking…';
+      const ok = await DB.unlock($('#lockPass').value);
+      if (ok) await startApp(); else { $('#lockErr').textContent = 'That passphrase didn\'t work.'; $('#lockGo').disabled = false; $('#lockGo').textContent = 'Unlock'; $('#lockPass').select(); }
+    };
+    $('#lockForgot').onclick = () => showLock('recover');
+  } else {
+    L.innerHTML = `<form class="lock-card" id="recForm"><h2>Use your recovery key</h2>
+      <p class="small muted">It's the 24-character code you saved when you turned on the lock (like ABCD-EFGH-…). Then choose a new passphrase.</p>
+      <input id="recCode" placeholder="Recovery key" autocomplete="off" autocapitalize="characters" spellcheck="false" autofocus>
+      <input type="password" id="recP1" placeholder="New passphrase" autocomplete="new-password">
+      <input type="password" id="recP2" placeholder="New passphrase again" autocomplete="new-password">
+      <p class="small muted" id="recStr"></p>
+      <button class="btn primary" style="width:100%" id="recGo">Unlock and set new passphrase</button><p class="small overdue" id="recErr"></p>
+      <button type="button" class="btn ghost small" id="recBack">Back</button></form>`;
+    $('#recP1').oninput = e => $('#recStr').textContent = strengthNote(e.target.value);
+    $('#recBack').onclick = () => showLock('pass');
+    $('#recForm').onsubmit = async e => {
+      e.preventDefault();
+      const p1 = $('#recP1').value, p2 = $('#recP2').value;
+      if (p1.length < 10) { $('#recErr').textContent = 'Use at least 10 characters for the new passphrase.'; return; }
+      if (p1 !== p2) { $('#recErr').textContent = 'The two passphrases don\'t match.'; return; }
+      $('#recGo').disabled = true; $('#recGo').textContent = 'Checking…';
+      if (!(await DB.unlockWithRecovery($('#recCode').value))) { $('#recErr').textContent = 'That recovery key didn\'t work. Check for typos.'; $('#recGo').disabled = false; $('#recGo').textContent = 'Unlock and set new passphrase'; return; }
+      await DB.changePassphrase(p1);
+      await startApp();
+      toast('New passphrase set. Your recovery key still works. Sync once so your other device gets the new passphrase.', 7000);
+    };
+  }
+}
+function passFields(label = 'Passphrase') {
+  return `<div class="field"><label>${label}</label><input type="password" id="pp1" autocomplete="new-password" autofocus></div>
+    <div class="field"><label>Type it again</label><input type="password" id="pp2" autocomplete="new-password"></div><p class="small muted" id="ppStr">Use at least 10 characters. Four random words works well.</p>`;
+}
+function readPass(root) {
+  const p1 = $('#pp1', root).value, p2 = $('#pp2', root).value;
+  if (p1.length < 10) { toast('Use at least 10 characters'); return null; }
+  if (p1 !== p2) { toast('The two passphrases don\'t match'); return null; }
+  return p1;
+}
+function showRecoveryKey(code, done) {
+  const text = `ClearPath Support Desk recovery key\n\n${code}\n\nUse this if you forget your passphrase: on the lock screen, tap "Forgot your passphrase?".\nIt works on your laptop and your phone, and it opens your encrypted backup files.\nKeep it somewhere safe that isn't this device: a password manager, or printed and put away.\nCreated ${new Date().toLocaleString()}\n`;
+  openModal(`<div class="modal-head"><h2>Save your recovery key</h2></div>
+    <p>If you forget your passphrase, this key is the <b>only</b> way back in. No one else can recover your data.</p>
+    <pre class="digest" style="font-size:20px;text-align:center;letter-spacing:.05em" id="rcCode">${esc(code)}</pre>
+    <div class="row"><button class="btn" id="rcCopy">Copy</button><button class="btn" id="rcDl">Download as a file</button><button class="btn" id="rcPrint">Print</button></div>
+    <p class="small muted">Good places: a password manager (Bitwarden, 1Password, Google Password Manager), or printed and kept with your important papers. Don't keep it only on this phone or laptop.</p>
+    <label style="color:var(--ink)"><input type="checkbox" id="rcSaved" style="width:auto"> I saved my recovery key somewhere safe</label>
+    <div class="modal-foot"><button class="btn primary" id="rcDone" disabled>Done</button></div>`, root => {
+    $('#rcCopy', root).onclick = () => copy(code);
+    $('#rcDl', root).onclick = () => download('clearpath-recovery-key.txt', text);
+    $('#rcPrint', root).onclick = () => { const w = window.open('', '_blank'); if (!w) { toast('Allow pop-ups to print, or use Download'); return; } w.document.write(`<pre style="font:16px monospace;white-space:pre-wrap">${esc(text)}</pre>`); w.document.close(); w.focus(); w.print(); };
+    $('#rcSaved', root).onchange = e => { $('#rcDone', root).disabled = !e.target.checked; };
+    $('#rcDone', root).onclick = () => { closeModal(); done && done(); };
+  });
+}
+function enableLockFlow() {
+  openModal(`<form id="elf"><div class="modal-head"><h2>Turn on lock & encryption</h2><button type="button" class="icon-btn" data-close>✕</button></div>
+    <p class="small">Choose a passphrase. You'll type it each time you open the app and after it locks itself. Next you'll get a recovery key to save in case you forget it.</p>
+    ${passFields('Choose a passphrase')}
+    <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" id="elGo">Continue</button></div></form>`, root => {
+    $('#pp1', root).oninput = e => $('#ppStr', root).textContent = strengthNote(e.target.value);
+    $('#elf', root).onsubmit = async e => {
+      e.preventDefault();
+      const p = readPass(root); if (!p) return;
+      $('#elGo', root).disabled = true; $('#elGo', root).textContent = 'Encrypting…';
+      const code = await DB.enableLock(p);
+      await DB.meta('autoLockMin', autoLockMin);
+      renderLockBtn();
+      showRecoveryKey(code, () => { render(); toast('Lock is on. Send a sync file to your phone and open it there with the same passphrase.', 7000); });
+    };
+  });
+}
+function confirmPassModal(title, body, onOk) {
+  openModal(`<form id="cpf"><div class="modal-head"><h2>${title}</h2><button type="button" class="icon-btn" data-close>✕</button></div>${body}
+    <div class="field"><label>Current passphrase</label><input type="password" id="cpCur" autocomplete="current-password" autofocus></div>
+    <div id="cpExtra"></div>
+    <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" id="cpGo">Continue</button></div></form>`, root => {
+    $('#cpf', root).onsubmit = async e => {
+      e.preventDefault();
+      $('#cpGo', root).disabled = true;
+      const ok = await DB.unlock($("#cpCur", root).value);
+      $('#cpGo', root).disabled = false;
+      if (!ok) { toast('That passphrase didn\'t work'); return; }
+      await onOk(root);
+    };
+    return null;
+  });
+}
+function changePassFlow() {
+  confirmPassModal('Change passphrase', '', async () => {
+    openModal(`<form id="npf"><div class="modal-head"><h2>New passphrase</h2></div>${passFields('New passphrase')}
+      <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">Save</button></div></form>`, root => {
+      $('#pp1', root).oninput = e => $('#ppStr', root).textContent = strengthNote(e.target.value);
+      $('#npf', root).onsubmit = async e => { e.preventDefault(); const p = readPass(root); if (!p) return; await DB.changePassphrase(p); closeModal(); toast('Passphrase changed. Sync once so your other device uses it too.', 6000); };
+    });
+  });
+}
+function newRecoveryFlow() {
+  confirmPassModal('Make a new recovery key', '<p class="small">Your old recovery key stops working on this device. Older backup files still open with the old key or your passphrase.</p>', async () => {
+    const code = await DB.newRecoveryKey();
+    showRecoveryKey(code, () => toast('New recovery key saved. Sync once so your other device uses it too.', 6000));
+  });
+}
+function disableLockFlow() {
+  confirmPassModal('Turn off lock & encryption', '<p class="small">Your data on this device will be stored unencrypted, and new backup and sync files won\'t be encrypted. Turn it off on your other device too.</p>', async () => {
+    await DB.disableLock(); closeModal(); renderLockBtn(); render(); toast('Lock is off');
+  });
+}
+// Encrypted sync/backup file from a lock this device doesn't share yet.
+function askFileSecret(snap, join) {
+  return new Promise(resolve => {
+    let done = false;
+    openModal(`<form id="fsf"><div class="modal-head"><h2>This file is locked</h2></div>
+      <p class="small">${join ? `It was encrypted on ${esc(snap.deviceName || 'your other device')}. Enter that passphrase (or the recovery key). This device will then use the same lock, so both open with one passphrase.` : `It was encrypted with a different lock. Enter the passphrase or recovery key used on ${esc(snap.deviceName || 'that device')}.`}</p>
+      <div class="field"><input type="password" id="fsP" placeholder="Passphrase or recovery key" autocomplete="off" autofocus></div>
+      <div class="modal-foot"><button type="button" class="btn" id="fsCancel">Cancel</button><button class="btn primary" id="fsGo">Open file</button></div></form>`, root => {
+      $('#fsCancel', root).onclick = () => { done = true; closeModal(); resolve(null); };
+      $('#fsf', root).onsubmit = async e => {
+        e.preventDefault(); $('#fsGo', root).disabled = true; $('#fsGo', root).textContent = 'Checking…';
+        const key = await DB.keyFor(snap.vault, $('#fsP', root).value);
+        $('#fsGo', root).disabled = false; $('#fsGo', root).textContent = 'Open file';
+        if (!key) { toast('That didn\'t open the file'); return; }
+        done = true; closeModal(); resolve(key);
+      };
+      return () => { if (!done) resolve(null); };
+    });
+  });
+}
+
 // ---------- startup ----------
 // Starter data from the ClearPath Support Playbook. Fixed ids and the playbook's date as the
 // timestamp, so the laptop and the phone end up with one copy each instead of two.
@@ -1235,6 +1427,7 @@ async function seed() {
 }
 let reloading = false, again = false;
 async function reload() {
+  if (DB.isLocked()) return;
   if (reloading) { again = true; return; }
   reloading = true;
   try { await load(); if (current !== 'board' || !Board.state) render(); else { renderNav(); renderBanner(); } } finally { reloading = false; }
@@ -1242,12 +1435,21 @@ async function reload() {
 }
 DB.onChange(debounce(() => { reload(); autoBackup(); }, 60));
 
-(async () => {
+async function startApp() {
   await seed();
   mySignoff = (await DB.meta('signoff')) || '';
   if (!(await DB.meta('deviceName'))) await DB.meta('deviceName', /Android/i.test(navigator.userAgent) ? 'Phone' : 'Laptop');
   await load();
+  $('#lock').hidden = true;
+  document.body.classList.remove('locked');
   go();
+  lastActivity = Date.now();
+  renderLockBtn();
+}
+(async () => {
+  await DB.loadVault();
+  autoLockMin = (await DB.meta('autoLockMin')) ?? 10;
+  if (DB.isLocked()) showLock(); else await startApp();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
 })();
