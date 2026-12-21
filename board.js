@@ -13,6 +13,10 @@ const Board = (() => {
   let view = { x: 0, y: 0, k: 1 };
   let selected = null; // {kind:'node'|'edge', id}
   let drag = null;
+  let locked = true;          // locked: boxes and arrows can't be moved or changed; you can still look, pan and zoom
+  const pts = new Map();      // active pointers, for two-finger pinch zoom
+  let pinch = null;
+  let globalListeners = false;
 
   function el(name, attrs = {}, parent) {
     const e = document.createElementNS(NS, name);
@@ -36,7 +40,14 @@ const Board = (() => {
     gEdges = el('g', {}, gRoot);
     gNodes = el('g', {}, gRoot);
     tmpLine = el('line', { class: 'edge tmp', 'marker-end': 'url(#arrow)', visibility: 'hidden' }, gRoot);
+    svg.addEventListener('pointerdown', trackDown, true);
     svg.addEventListener('pointerdown', bgDown);
+    if (!globalListeners) {
+      globalListeners = true;
+      window.addEventListener('pointermove', trackMove, true);
+      window.addEventListener('pointerup', trackUp, true);
+      window.addEventListener('pointercancel', trackUp, true);
+    }
     svg.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY); }, { passive: false });
     render();
   }
@@ -102,10 +113,12 @@ const Board = (() => {
       const t = el('text', { x: 10, y: 37, class: 'node-label' }, g);
       t.textContent = n.label.length > 27 ? n.label.slice(0, 26) + '…' : n.label;
       const title = el('title', {}, g); title.textContent = n.label;
-      const h = el('circle', { cx: W, cy: H / 2, r: 9, class: 'handle' }, g);
-      h.addEventListener('pointerdown', ev => startConnect(ev, n));
+      if (!locked) {
+        const h = el('circle', { cx: W, cy: H / 2, r: 11, class: 'handle' }, g);
+        h.addEventListener('pointerdown', ev => startConnect(ev, n));
+      }
       g.addEventListener('pointerdown', ev => startMove(ev, n));
-      g.addEventListener('dblclick', () => Board.onEditNode && Board.onEditNode(n));
+      g.addEventListener('dblclick', () => !locked && Board.onEditNode && Board.onEditNode(n));
     }
     applyView();
     Board.onSelect && Board.onSelect(selected && (selected.kind === 'node' ? { kind: 'node', item: node(selected.id) } : { kind: 'edge', item: state.edges.find(e => e.id === selected.id) }));
@@ -115,6 +128,12 @@ const Board = (() => {
 
   function startMove(ev, n) {
     ev.stopPropagation();
+    if (pinch) return;
+    if (locked) {
+      // Locked: dragging on a box pans the board; a tap selects it to read.
+      drag = { mode: 'pan', sx: ev.clientX, sy: ev.clientY, vx: view.x, vy: view.y, moved: false, tapSelect: n.id };
+      capture(ev); return;
+    }
     const p = toWorld(ev.clientX, ev.clientY);
     drag = { mode: 'move', n, dx: p.x - n.x, dy: p.y - n.y, moved: false };
     selected = { kind: 'node', id: n.id };
@@ -122,6 +141,7 @@ const Board = (() => {
   }
   function startConnect(ev, n) {
     ev.stopPropagation();
+    if (locked || pinch) return;
     drag = { mode: 'connect', from: n };
     const c = { x: n.x + W, y: n.y + H / 2 };
     tmpLine.setAttribute('x1', c.x); tmpLine.setAttribute('y1', c.y);
@@ -130,6 +150,7 @@ const Board = (() => {
     capture(ev);
   }
   function bgDown(ev) {
+    if (pinch) return;
     drag = { mode: 'pan', sx: ev.clientX, sy: ev.clientY, vx: view.x, vy: view.y, moved: false };
     capture(ev);
   }
@@ -140,7 +161,7 @@ const Board = (() => {
     ev.preventDefault();
   }
   function move(ev) {
-    if (!drag) return;
+    if (!drag || pinch) return;
     if (drag.mode === 'move') {
       const p = toWorld(ev.clientX, ev.clientY);
       drag.n.x = Math.round(p.x - drag.dx); drag.n.y = Math.round(p.y - drag.dy); drag.moved = true;
@@ -167,8 +188,50 @@ const Board = (() => {
         const e = { id: DB.uid(), from: d.from.id, to: target.id, label: '' };
         state.edges.push(e); selected = { kind: 'edge', id: e.id }; render(); save();
       }
-    } else if (d.mode === 'pan' && !d.moved) { select(null); }
+    } else if (d.mode === 'pan' && !d.moved) { select(d.tapSelect ? { kind: 'node', id: d.tapSelect } : null); }
   }
+
+  // ----- two-finger pinch to zoom (and pan with the fingers' midpoint) -----
+  function trackDown(ev) {
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pts.size === 2) startPinch();
+  }
+  function trackMove(ev) {
+    if (!pts.has(ev.pointerId)) return;
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pinch) doPinch();
+  }
+  function trackUp(ev) {
+    pts.delete(ev.pointerId);
+    if (pinch && pts.size < 2) pinch = null;
+  }
+  function pinchGeom() {
+    const [a, b] = [...pts.values()];
+    return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+  }
+  function startPinch() {
+    // Cancel any one-finger drag that started a moment earlier.
+    if (drag) {
+      if (drag.mode === 'connect') tmpLine.setAttribute('visibility', 'hidden');
+      if (drag.mode === 'move' && drag.moved) save();
+      drag = null;
+      window.removeEventListener('pointermove', move);
+    }
+    const g = pinchGeom();
+    const r = svg.getBoundingClientRect();
+    pinch = { d0: g.d, k0: view.k, wx: (g.mx - r.left - view.x) / view.k, wy: (g.my - r.top - view.y) / view.k };
+  }
+  function doPinch() {
+    const g = pinchGeom();
+    const r = svg.getBoundingClientRect();
+    const k = Math.min(2.5, Math.max(0.3, pinch.k0 * g.d / pinch.d0));
+    view.k = k;
+    view.x = g.mx - r.left - pinch.wx * k;
+    view.y = g.my - r.top - pinch.wy * k;
+    applyView();
+  }
+
+  function setLocked(v) { locked = !!v; if (locked) tmpLine.setAttribute('visibility', 'hidden'); render(); }
 
   function save() { onSave && onSave(state); }
 
@@ -181,7 +244,7 @@ const Board = (() => {
     return n;
   }
   function deleteSelected() {
-    if (!selected) return;
+    if (!selected || locked) return;
     if (selected.kind === 'node') {
       state.nodes = state.nodes.filter(n => n.id !== selected.id);
       state.edges = state.edges.filter(e => e.from !== selected.id && e.to !== selected.id);
@@ -189,7 +252,7 @@ const Board = (() => {
     selected = null; render(); save();
   }
   function updateSelected(patch) {
-    if (!selected) return;
+    if (!selected || locked) return;
     const item = selected.kind === 'node' ? node(selected.id) : state.edges.find(e => e.id === selected.id);
     Object.assign(item, patch); render(); save();
   }
@@ -219,6 +282,6 @@ const Board = (() => {
     return out;
   }
 
-  return { mount, addNode, deleteSelected, updateSelected, autoLayout, fit, zoomAt, has, rules, TYPES, get state() { return state; } };
+  return { mount, setLocked, get locked() { return locked; }, addNode, deleteSelected, updateSelected, autoLayout, fit, zoomAt, has, rules, TYPES, get state() { return state; } };
 })();
 window.Board = Board;

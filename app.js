@@ -595,6 +595,7 @@ function liveCall() {
 function viewBoard(v) {
   v.innerHTML = `
     <div class="filters">
+      <button class="btn" id="bLock"></button>
       <button class="btn" data-add="request">＋ Request type</button>
       <button class="btn" data-add="owner">＋ Owner</button>
       <button class="btn" data-add="action">＋ Follow-up action</button>
@@ -611,7 +612,7 @@ function viewBoard(v) {
       <div class="board-side">
         <div class="card" id="bSel"></div>
         <div class="card"><h3>How it works</h3>
-          <p class="small">Drag a box to move it. Drag from the <b>round handle</b> on a box's right edge onto another box to draw an arrow. Tap an arrow or box to edit or delete it. Drag the background to pan.</p>
+          <p class="small">The board starts <b>locked</b> so nothing moves by accident. Tap <b>Unlock to edit</b>, then drag a box to move it, or drag from the <b>round handle</b> on a box's right edge onto another box to draw an arrow. Tap an arrow or box to edit or delete it. Drag to pan; pinch with two fingers (or use the mouse wheel) to zoom.</p>
           <p class="small"><b>Request type → Owner</b> arrows become routing rules: when you pick that category on a new task, the owner is filled in. <b>Owner → Action</b> or <b>Request type → Action</b> arrows fill in the follow-up.</p>
           <div class="legend"><span><i style="background:var(--n-request);border-color:var(--n-request-b)"></i>Request type (matches a category)</span><span><i style="background:var(--n-owner);border-color:var(--n-owner-b)"></i>Owner</span><span><i style="background:var(--n-action);border-color:var(--n-action-b)"></i>Follow-up action</span><span><i style="background:var(--n-note);border-color:var(--n-note-b)"></i>Note</span></div>
         </div>
@@ -623,6 +624,19 @@ function viewBoard(v) {
     const box = $('#bSel');
     if (!box) return;
     if (!sel || !sel.item) { box.innerHTML = '<h3>Nothing selected</h3><p class="small muted">Tap a box or an arrow.</p>'; return; }
+    if (Board.locked) {
+      const st = Board.state;
+      if (sel.kind === 'node') {
+        const n = sel.item;
+        const outs = st.edges.filter(e => e.from === n.id).map(e => st.nodes.find(x => x.id === e.to)?.label).filter(Boolean);
+        const ins = st.edges.filter(e => e.to === n.id).map(e => st.nodes.find(x => x.id === e.from)?.label).filter(Boolean);
+        box.innerHTML = `<h3>${esc(n.label)}</h3><p class="small muted">${esc(Board.TYPES[n.type].label)}</p>${outs.length ? `<p class="small">→ ${outs.map(esc).join(', ')}</p>` : ''}${ins.length ? `<p class="small">From: ${ins.map(esc).join(', ')}</p>` : ''}<p class="small muted">🔒 Unlock the board to change this.</p>`;
+      } else {
+        const e = sel.item, a = st.nodes.find(n => n.id === e.from), b = st.nodes.find(n => n.id === e.to);
+        box.innerHTML = `<h3>Arrow</h3><p class="small">${esc(a?.label)} → ${esc(b?.label)}${e.label ? ` (${esc(e.label)})` : ''}</p><p class="small muted">🔒 Unlock the board to change this.</p>`;
+      }
+      return;
+    }
     if (sel.kind === 'node') {
       const n = sel.item;
       box.innerHTML = `<h3>${esc(Board.TYPES[n.type].label)}</h3>
@@ -646,6 +660,15 @@ function viewBoard(v) {
     $('#bDel').onclick = () => Board.deleteSelected();
   };
   Board.mount($('#boardHost', v), structuredClone(S.board), saveBoard);
+  const applyLock = locked => {
+    Board.setLocked(locked);
+    const b = $('#bLock', v);
+    b.innerHTML = locked ? '🔒 Locked · Unlock to edit' : '🔓 Editing · Lock';
+    b.classList.toggle('primary', !locked);
+    $$('[data-add], #bImport, #bLayout', v).forEach(x => { x.disabled = locked; x.hidden = locked; });
+  };
+  DB.meta('boardLocked').then(val => applyLock(val !== false));
+  $('#bLock', v).onclick = async () => { const nv = !Board.locked; await DB.meta('boardLocked', nv); applyLock(nv); };
   setTimeout(() => Board.fit(), 0);
   $$('[data-add]', v).forEach(b => b.onclick = () => {
     const type = b.dataset.add;

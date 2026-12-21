@@ -1,4 +1,4 @@
-const CACHE = 'cp-desk-v7';
+const CACHE = 'cp-desk-v8';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './platform.js', './db.js', './csv.js', './board.js', './playbook.js', './manifest.webmanifest', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
