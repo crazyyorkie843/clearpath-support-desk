@@ -106,15 +106,28 @@ function renderNav() {
   const counts = { tasks: open, conversations: S.conversations.length, recordings: S.recordings.length, contacts: S.contacts.length };
   $('#navlinks').innerHTML = Object.entries(VIEWS).map(([k, v]) =>
     `<a href="#${k}" class="${k === current ? 'active' : ''}"><span>${v.icon} ${esc(v.title)}</span>${counts[k] ? `<span class="count">${counts[k]}</span>` : ''}</a>`).join('');
+  // Phone: bottom bar with the main screens, and More for everything else.
+  const main = [['today', '☀️', 'Today'], ['tasks', '✅', 'Tasks'], ['conversations', '💬', 'Inbox'], ['board', '🧭', 'Routing']];
+  const inMore = !main.some(([k]) => k === current);
+  $('#bottomNav').innerHTML = main.map(([k, i, l]) => `<a href="#${k}" class="${k === current ? 'active' : ''}"><span class="bi">${i}</span><span>${l}</span>${k === 'tasks' && open ? `<b class="badge">${open}</b>` : ''}</a>`).join('')
+    + `<button type="button" id="moreBtn" class="${inMore ? 'active' : ''}"><span class="bi">☰</span><span>More</span></button>`;
+  $('#moreBtn').onclick = () => toggleNav(true);
+}
+function toggleNav(open) {
+  const nav = $('#nav');
+  const want = open === undefined ? !nav.classList.contains('open') : open;
+  nav.classList.toggle('open', want);
+  $('#navBackdrop').hidden = !want;
 }
 function go() {
   const h = location.hash.slice(1).split('?')[0] || 'today';
   current = VIEWS[h] || h === 'search' ? h : 'today';
-  $('#nav').classList.remove('open');
+  toggleNav(false);
   render();
 }
 window.addEventListener('hashchange', go);
-$('#menuBtn').onclick = () => $('#nav').classList.toggle('open');
+$('#menuBtn').onclick = () => toggleNav();
+$('#navBackdrop').onclick = () => toggleNav(false);
 $('#newTaskBtn').onclick = () => taskForm();
 $('#callBtn').onclick = () => liveCall();
 $('#globalSearch').addEventListener('input', e => { searchQ = e.target.value.trim(); if (searchQ) { if (location.hash !== '#search') location.hash = 'search'; else render(); } else if (current === 'search') location.hash = 'today'; });
@@ -1270,7 +1283,7 @@ function lockNow() {
   modalClose = null; $('#modal').hidden = true; $('#modalBody').innerHTML = '';
   DB.lock();
   for (const k of Object.keys(S)) S[k] = Array.isArray(S[k]) ? [] : null;
-  $('#view').innerHTML = ''; $('#navlinks').innerHTML = '';
+  $('#view').innerHTML = ''; $('#navlinks').innerHTML = ''; $('#bottomNav').innerHTML = ''; toggleNav(false);
   showLock();
 }
 function strengthNote(p) {
