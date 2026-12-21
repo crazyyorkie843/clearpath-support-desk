@@ -11,6 +11,7 @@ keeps all data on the device, and works with no signal.
 - **Routing board**: drag boxes for request types, owners and follow-up actions and draw arrows between them. Request type → Owner arrows fill in the owner on new tasks.
 - **Feedback for builders**: bugs, feature requests and feedback ranked by how many customers asked.
 - **Recordings**: Plaud links, transcripts, attached audio files and in-app voice notes, linked to tasks and conversations.
+- **Plaud round trip** (can be turned off in Settings): *Send to Plaud* shares the audio named only with a code and the date (e.g. `CP-7F3K 2026-12-21 1430.wav`, no customer names; WebM is converted to WAV). Bring the transcript or summary back with *Paste from Plaud*, or on Android share it from Plaud to Support Desk; the code matches it to the right recording. The app never contacts Plaud by itself.
 - **Customers**, **Reply templates**, **Owner digest** (morning/evening summary to copy or email).
 - **Backup, sync & CSV**: automatic backups to a folder (Linux Chrome/Chromium), backup files, laptop ↔ phone sync with conflict choice, CSV import/export for every list.
 

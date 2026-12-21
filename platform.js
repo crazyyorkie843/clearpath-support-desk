@@ -2,7 +2,7 @@
 //  - in a browser (the website / installed web app)
 //  - as the Linux desktop app (Electron; preload.js exposes window.desktop)
 //  - as the Android app (Capacitor; window.Capacitor with Filesystem and Share plugins)
-const APP_VERSION = '1.3.4';
+const APP_VERSION = '1.3.5';
 const REPO = 'crazyyorkie843/clearpath-support-desk';
 const Platform = (() => {
   const cap = window.Capacitor;

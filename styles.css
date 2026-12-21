@@ -219,3 +219,4 @@ body.locked .app { visibility: hidden; }
   .stat { padding: 10px 12px; }
   .stat b { font-size: 22px; }
 }
+.pill.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; background: var(--brand); color: var(--brand-ink); letter-spacing: .5px; }

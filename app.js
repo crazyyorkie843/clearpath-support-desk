@@ -566,7 +566,7 @@ function liveCall() {
       if (rec && rec.state === 'recording') { await stopRec(); rb.textContent = '🎙️ Recording saved with the call'; rb.disabled = true; $('#lcRecState').innerHTML = ''; return; }
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        rec = new MediaRecorder(stream); chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
+        rec = new MediaRecorder(stream, recorderOptions()); chunks = []; rec.ondataavailable = e => e.data.size && chunks.push(e.data);
         rec.start(1000); recStart = Date.now();
         rb.textContent = '⏹ Stop recording'; $('#lcRecState').innerHTML = '<span class="rec-dot"></span> Recording';
       } catch (err) { toast('Microphone not available: ' + err.message); }
@@ -722,14 +722,150 @@ function viewFeedback(v) {
 }
 
 // ---------- Recordings ----------
+// ---------- Plaud round trip ----------
+// Out: the audio goes to Plaud named only with a short code and the date/time (no customer names).
+// Back: the transcript or summary comes back by share (Android) or paste, matched by that code.
+let plaudOn = true, appStarted = false;
+const PLAUD_OK = /(mp4|m4a|mpeg|mp3|wav|aac|3gp|x-m4a)/i;
+function plaudCode() {
+  const A = '23456789ABCDEFGHJKMNPQRSTVWXYZ';
+  return 'CP-' + [...crypto.getRandomValues(new Uint8Array(4))].map(x => A[x % A.length]).join('');
+}
+function plaudFileStem(r) {
+  const d = new Date(r.at || r.createdAt || Date.now());
+  const p = n => String(n).padStart(2, '0');
+  return `${r.plaudCode} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}${p(d.getMinutes())}`;
+}
+// Recorders: prefer a format Plaud takes directly.
+function recorderOptions() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return {};
+  for (const t of ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm']) if (MediaRecorder.isTypeSupported(t)) return { mimeType: t };
+  return {};
+}
+// Convert audio Plaud may not accept (e.g. WebM) to a 16 kHz mono WAV, which is fine for speech.
+async function toWav(blob) {
+  const buf = await blob.arrayBuffer();
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  let audio;
+  try { audio = await ctx.decodeAudioData(buf); } finally { ctx.close && ctx.close(); }
+  const rate = 16000;
+  const off = new OfflineAudioContext(1, Math.ceil(audio.duration * rate), rate);
+  const src = off.createBufferSource(); src.buffer = audio; src.connect(off.destination); src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const out = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) out.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); out.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, 1, true); out.setUint32(24, rate, true);
+  out.setUint32(28, rate * 2, true); out.setUint16(32, 2, true); out.setUint16(34, 16, true); w(36, 'data'); out.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) { const v = Math.max(-1, Math.min(1, pcm[i])); out.setInt16(44 + i * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true); }
+  return new Blob([out], { type: 'audio/wav' });
+}
+function extFor(type) {
+  if (/wav/.test(type)) return 'wav';
+  if (/mpeg|mp3/.test(type)) return 'mp3';
+  if (/aac/.test(type)) return 'aac';
+  if (/3gp/.test(type)) return '3gp';
+  return 'mp4';
+}
+async function sendToPlaud(rec) {
+  let blob = await DB.blobGet(rec.id);
+  if (!blob) { toast('The audio for this recording is on your other device. Send it from there.', 5000); return; }
+  const r = { ...rec };
+  if (!r.plaudCode) r.plaudCode = plaudCode();
+  if (!PLAUD_OK.test(blob.type || '')) {
+    toast('Getting the audio ready for Plaud…', 8000);
+    try { blob = await toWav(blob); } catch (e) { toast('Could not convert this audio: ' + e.message, 6000); return; }
+  }
+  const name = `${plaudFileStem(r)}.${extFor(blob.type)}`;
+  await DB.put('recordings', { ...r, plaudStatus: 'sent', plaudSentAt: stamp() });
+  if (Platform.android) {
+    try {
+      const uri = await Platform.saveAndroid(name, blob, 'Plaud');
+      await Platform.share(uri, name);
+      toast(`Pick Plaud in the share menu. It's named ${r.plaudCode}.`, 6000);
+    } catch (e) { toast('Could not share: ' + e.message, 6000); }
+    return;
+  }
+  download(name, blob);
+  openModal(`<div class="modal-head"><h2>Upload it to Plaud</h2></div>
+    <p class="small">Saved <b>${esc(name)}</b>. Upload that file on Plaud's website (or in the Plaud app). It only carries the code <b>${esc(r.plaudCode)}</b> and the date, with no names.</p>
+    <p class="small muted">When Plaud has transcribed it, copy the transcript in Plaud and use <b>Paste from Plaud</b> here.</p>
+    <div class="modal-foot"><button class="btn" data-close>Close</button><button class="btn primary" id="plOpen">Open Plaud</button></div>`, root => {
+    $('#plOpen', root).onclick = () => { Platform.openExternal('https://web.plaud.ai/'); closeModal(); };
+  });
+}
+// Decide whether pasted Plaud text is a transcript (timestamps / speakers) or a summary.
+function guessKind(text) {
+  const lines = text.split('\n').slice(0, 40);
+  const ts = lines.filter(l => /\b\d{1,2}:\d{2}(:\d{2})?\b/.test(l) || /^\s*(speaker\s*\d+|[A-Z][a-z]+ ?[A-Z]?[a-z]*)\s*[:：]/i.test(l)).length;
+  return ts >= Math.min(3, Math.ceil(lines.length / 4)) ? 'transcript' : 'summary';
+}
+function findCode(text) { const m = String(text || '').match(/\bCP-[23456789ABCDEFGHJKMNPQRSTVWXYZ]{4}\b/i); return m ? m[0].toUpperCase() : null; }
+// Paste / receive Plaud text. `target` = a recording to attach to (when opened from a recording).
+async function plaudPaste(target, shared) {
+  let text = shared ? (shared.text || '') : '';
+  if (!shared) { try { text = await navigator.clipboard.readText(); } catch {} }
+  const code = findCode(`${shared?.subject || ''} ${shared?.name || ''} ${text}`);
+  let match = target || (code && S.recordings.find(r => (r.plaudCode || '').toUpperCase() === code));
+  const waiting = S.recordings.filter(r => r.plaudCode).sort(byNewest).slice(0, 50);
+  const others = S.recordings.filter(r => !r.plaudCode).sort(byNewest).slice(0, 50);
+  const label = r => `${r.plaudCode ? r.plaudCode + ' · ' : ''}${r.title}`;
+  openModal(`<form id="ppf"><div class="modal-head"><h2>${shared ? 'From Plaud' : 'Paste from Plaud'}</h2><button type="button" class="icon-btn" data-close>✕</button></div>
+    <p class="small muted">In Plaud, open the recording and use <b>Copy</b> (transcript or summary), or <b>Export › TXT</b> and share it to Support Desk.</p>
+    <div class="field"><label>Attach to</label><select id="ppRec">
+      ${match ? '' : '<option value="">— choose the recording —</option>'}
+      ${waiting.length ? `<optgroup label="Sent to Plaud">${waiting.map(r => `<option value="${r.id}" ${match && match.id === r.id ? 'selected' : ''}>${esc(label(r))}</option>`).join('')}</optgroup>` : ''}
+      ${others.length ? `<optgroup label="Other recordings">${others.map(r => `<option value="${r.id}" ${match && match.id === r.id ? 'selected' : ''}>${esc(label(r))}</option>`).join('')}</optgroup>` : ''}
+      <option value="__new">＋ New recording</option></select>
+      ${code ? `<p class="small">Found code <b>${esc(code)}</b>${match ? ` → ${esc(match.title)}` : ', but no recording has it on this device'}.</p>` : ''}</div>
+    <div class="field"><label>This is the</label><select id="ppKind"><option value="transcript">Transcript</option><option value="summary">Summary / notes</option></select></div>
+    <div class="field"><label>Text from Plaud</label><textarea id="ppText" style="min-height:200px" placeholder="Long-press and Paste here">${esc(text)}</textarea>
+      <div class="row"><button type="button" class="btn small" id="ppFile">Or open a .txt file…</button></div></div>
+    <p class="small"><label style="display:inline;color:var(--ink)"><input type="checkbox" id="ppReplace" style="width:auto"> Replace what's already there (otherwise it's added below)</label></p>
+    <div class="modal-foot"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">Attach</button></div></form>`, root => {
+    const kind = $('#ppKind', root), ta = $('#ppText', root);
+    if (text) kind.value = guessKind(text);
+    ta.oninput = debounce(() => { kind.value = guessKind(ta.value); const c = findCode(ta.value); const r = c && S.recordings.find(x => (x.plaudCode || '').toUpperCase() === c); if (r) $('#ppRec', root).value = r.id; }, 400);
+    $('#ppFile', root).onclick = async () => { const f = await pickFile('.txt,text/plain'); if (f) { ta.value = await f.text(); ta.oninput(); } };
+    $('#ppf', root).onsubmit = async e => {
+      e.preventDefault();
+      const body = ta.value.trim();
+      if (!body) { toast('Paste the text from Plaud first'); return; }
+      if (sensitiveHits(body).length) toast('Heads up: this text may include sensitive numbers. Check it.', 5000);
+      let recId = $('#ppRec', root).value;
+      let rec;
+      if (recId === '__new' || !recId) rec = { title: code ? `Plaud ${code}` : 'Plaud recording', source: 'Plaud', at: stamp(), taskIds: [], plaudCode: code || undefined };
+      else rec = S.recordings.find(r => r.id === recId);
+      const field = kind.value;
+      const val = $('#ppReplace', root).checked || !rec[field] ? body : `${rec[field]}\n\n${body}`;
+      await DB.put('recordings', { ...rec, [field]: val, source: rec.source || 'Plaud', plaudStatus: 'back', plaudBackAt: stamp() });
+      closeModal(); toast(`${field === 'transcript' ? 'Transcript' : 'Summary'} attached`);
+    };
+  });
+}
+// Android: text shared from Plaud into the app ("Share › Support Desk").
+async function checkSharedIn() {
+  if (!Platform.android || !appStarted || DB.isLocked() || !$('#modal').hidden) return;
+  try {
+    const res = await window.Capacitor.nativePromise('ShareIn', 'getPending', {});
+    if (res && res.share && (res.share.text || '').trim()) plaudPaste(null, res.share);
+    else if (res && res.share && res.share.error) toast(res.share.error, 5000);
+  } catch {}
+}
+if (Platform.android) {
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(checkSharedIn, 400); });
+  setInterval(() => { if (!document.hidden) checkSharedIn(); }, 3000);
+}
+
 function viewRecordings(v) {
   const list = [...S.recordings].sort(byNewest);
   v.innerHTML = `
-    <div class="filters"><button class="btn primary" id="newRec">＋ Add recording</button>${window.MediaRecorder ? '<button class="btn" id="recNow">🎙️ Record a voice note</button>' : ''}<span class="spacer"></span><button class="btn" id="expRec">Export to CSV</button></div>
-    <p class="muted small">Keep track of Plaud recordings, call recordings and voice notes. Paste the Plaud link and transcript, or attach the audio file. Audio files stay on the device they were added on; the details and transcript sync.</p>
-    ${listOrEmpty(list, r => `<div class="item" data-rec="${r.id}"><div><div class="t">${esc(r.title)}</div><div class="meta"><span>${esc(r.source || '')}</span>${r.customer ? `<span>👤 ${esc(r.customer)}</span>` : ''}${r.duration ? `<span>⏱ ${fmtDur(r.duration)}</span>` : ''}${r.transcript ? '<span>📝 transcript</span>' : ''}${r.hasAudio ? '<span>🔊 audio</span>' : ''}${r.link ? '<span>🔗 link</span>' : ''}</div></div><div class="side"><span class="small muted">${fmtDT(r.at || r.createdAt)}</span></div></div>`, 'No recordings yet.')}`;
+    <div class="filters"><button class="btn primary" id="newRec">＋ Add recording</button>${window.MediaRecorder ? '<button class="btn" id="recNow">🎙️ Record a voice note</button>' : ''}${plaudOn ? '<button class="btn" id="plPaste">📋 Paste from Plaud</button>' : ''}<span class="spacer"></span><button class="btn" id="expRec">Export to CSV</button></div>
+    <p class="muted small">Keep track of Plaud recordings, call recordings and voice notes. ${plaudOn ? 'Send a recording to Plaud and it goes with only a code and the date, never names. Bring the transcript back with Paste from Plaud (or share it from Plaud to this app on Android).' : 'Paste the Plaud link and transcript, or attach the audio file.'} Audio files stay on the device they were added on; the details and transcript sync.</p>
+    ${listOrEmpty(list, r => `<div class="item" data-rec="${r.id}"><div><div class="t">${r.plaudCode ? `<span class="pill code">${esc(r.plaudCode)}</span> ` : ''}${esc(r.title)}</div><div class="meta"><span>${esc(r.source || '')}</span>${r.plaudStatus === 'sent' ? '<span>⏳ at Plaud</span>' : r.plaudStatus === 'back' ? '<span>✅ back from Plaud</span>' : ''}${r.customer ? `<span>👤 ${esc(r.customer)}</span>` : ''}${r.duration ? `<span>⏱ ${fmtDur(r.duration)}</span>` : ''}${r.transcript ? '<span>📝 transcript</span>' : ''}${r.hasAudio ? '<span>🔊 audio</span>' : ''}${r.link ? '<span>🔗 link</span>' : ''}</div></div><div class="side"><span class="small muted">${fmtDT(r.at || r.createdAt)}</span></div></div>`, 'No recordings yet.')}`;
   $('#newRec', v).onclick = () => recordingForm();
   const rn = $('#recNow', v); if (rn) rn.onclick = () => voiceNote();
+  const pp = $('#plPaste', v); if (pp) pp.onclick = () => plaudPaste();
   $('#expRec', v).onclick = () => exportCSV('recordings', list);
   bindItems(v);
 }
@@ -743,7 +879,7 @@ function voiceNote() {
       const b = $('#vnBtn', root);
       if (!rec) {
         try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch (e) { toast('Microphone not available: ' + e.message); return; }
-        rec = new MediaRecorder(stream); rec.ondataavailable = e => e.data.size && chunks.push(e.data); rec.start(1000); start = Date.now();
+        rec = new MediaRecorder(stream, recorderOptions()); rec.ondataavailable = e => e.data.size && chunks.push(e.data); rec.start(1000); start = Date.now();
         tick = setInterval(() => { const t = $('#vnT'); if (t) t.textContent = fmtDur((Date.now() - start) / 1000); }, 500);
         b.textContent = '⏹ Stop and save';
       } else {
@@ -765,7 +901,7 @@ function recordingForm(r) {
   const openTasks = S.tasks.filter(t => t.status !== 'Done' || (r.taskIds || []).includes(t.id)).sort(byNewest).slice(0, 200);
   openModal(`
     <form id="rf">
-      <div class="modal-head"><h2>${isNew ? 'Add recording' : 'Recording'}</h2><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>
+      <div class="modal-head"><h2>${isNew ? 'Add recording' : 'Recording'}${r.plaudCode ? ` <span class="pill code">${esc(r.plaudCode)}</span>` : ''}</h2><button type="button" class="icon-btn" data-close aria-label="Close">✕</button></div>
       <div class="field"><label>Title</label><input name="title" required value="${esc(r.title)}" autofocus placeholder="e.g. Call with Smith Land Co about estimates"></div>
       <div class="grid3">
         <div class="field"><label>Source</label><select name="source">${opts(SOURCES, r.source)}</select></div>
@@ -775,7 +911,8 @@ function recordingForm(r) {
       <div class="field"><label>Link (Plaud share link, cloud drive, etc.)</label><input name="link" type="url" value="${esc(r.link)}" placeholder="https://…"></div>
       <div class="field"><label>Audio file on this device</label>
         <div id="rfAudio">${r.hasAudio ? '<span class="small muted">Loading audio…</span>' : ''}</div>
-        <div class="row"><button type="button" class="btn small" id="rfAttach">Attach audio file…</button></div></div>
+        <div class="row"><button type="button" class="btn small" id="rfAttach">Attach audio file…</button>${plaudOn ? '<button type="button" class="btn small" id="rfPlaud">📤 Send to Plaud</button><button type="button" class="btn small" id="rfPaste">📋 Paste from Plaud</button>' : ''}</div>
+        ${plaudOn && r.plaudCode ? `<p class="small muted">In Plaud this one is named <b>${esc(r.plaudCode)}</b>${r.plaudSentAt ? `, sent ${esc(fmtDT(r.plaudSentAt))}` : ''}.</p>` : ''}</div>
       <div class="field"><label>Summary</label><textarea name="summary">${esc(r.summary)}</textarea></div>
       <div class="field"><label>Transcript</label><textarea name="transcript" style="min-height:140px">${esc(r.transcript)}</textarea></div>
       <div class="grid2">
@@ -794,6 +931,26 @@ function recordingForm(r) {
     };
     showAudio();
     $('#rfAttach', root).onclick = async () => { const f = await pickFile('audio/*'); if (f) { newBlob = f; if (!$('[name=title]', root).value) $('[name=title]', root).value = f.name.replace(/\.[^.]+$/, ''); showAudio(); } };
+    const save = async () => {
+      const form = $('#rf', root);
+      if (!form.reportValidity()) return null;
+      const fd = new FormData(form);
+      const o = formObj(form);
+      const cur = (r.id && S.recordings.find(x => x.id === r.id)) || r;
+      const rec = { ...cur, ...o, taskIds: fd.getAll('taskIds'), at: o.at ? new Date(o.at).toISOString() : stamp() };
+      if (newBlob) { rec.hasAudio = true; rec.audioDevice = await DB.deviceId(); rec.mime = newBlob.type; rec.fileName = newBlob.name || ''; }
+      const saved = await DB.put('recordings', rec);
+      if (newBlob) { await DB.blobPut(saved.id, newBlob); newBlob = null; }
+      return saved;
+    };
+    const pb = $('#rfPlaud', root);
+    if (pb) pb.onclick = async () => {
+      if (!newBlob && !(r.id && r.hasAudio && await DB.blobGet(r.id))) { toast(r.hasAudio ? 'The audio is on your other device. Send it from there.' : 'Attach or record the audio first', 4000); return; }
+      const saved = await save(); if (!saved) return;
+      closeModal(); await sendToPlaud(saved);
+    };
+    const pst = $('#rfPaste', root);
+    if (pst) pst.onclick = async () => { const saved = await save(); if (!saved) return; closeModal(); plaudPaste(saved); };
     $('#rf', root).onsubmit = async e => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -1184,6 +1341,7 @@ function viewSettings(v) {
   for (const c of S.categories) (groups[c.group || 'Other'] ||= []).push(c);
   v.innerHTML = `
     <div class="card"><h2>You</h2><div class="row"><label style="margin:0">Sign-off name for replies</label><input id="signoff" value="${esc(mySignoff)}" placeholder="Your first name" style="max-width:220px"><button class="btn" id="signSave">Save</button></div></div>
+    <div class="card"><h2>Plaud</h2><label style="margin:0;color:var(--ink)"><input type="checkbox" id="plaudOn" ${plaudOn ? 'checked' : ''} style="width:auto"> Show Send to Plaud and Paste from Plaud</label><p class="small muted">Turn this off to hide the Plaud buttons. The app never connects to Plaud by itself, so everything else works offline either way. Files sent to Plaud carry only a code and the date, no names.</p></div>
     <div class="card"><h2>ClearPath Support Playbook</h2><p class="small muted">Owners, categories, routes, what-to-collect lists and reply templates come from the playbook (Draft v2, Dec 19). If Jacob and Austin change who owns what, edit it here or on the routing board.</p>
       <div class="row"><button class="btn" id="pbAdd">Add anything missing from the playbook</button><button class="btn" id="pbBoard">Reset routing board to the playbook layout</button></div></div>
     <div class="grid2">
@@ -1198,6 +1356,7 @@ function viewSettings(v) {
       </div>
     </div>`;
   $('#addOwner', v).onclick = () => ownerForm();
+  $('#plaudOn', v).onchange = async e => { plaudOn = e.target.checked; await DB.meta('plaudOn', plaudOn); toast(plaudOn ? 'Plaud buttons on' : 'Plaud buttons off'); };
   $('#signSave', v).onclick = async () => { mySignoff = $('#signoff').value.trim(); await DB.meta('signoff', mySignoff); toast('Saved'); };
   $('#pbAdd', v).onclick = async () => { const n = await applyPlaybook(); toast(n ? `Added ${n} items from the playbook` : 'Everything from the playbook is already here'); };
   $('#pbBoard', v).onclick = async () => { if (!confirmInline($('#pbBoard', v))) return; await applyPlaybook({ replaceBoard: true }); toast('Routing board reset'); };
@@ -1514,6 +1673,7 @@ DB.onChange(debounce(() => { reload(); autoBackup(); }, 60));
 async function startApp() {
   await seed();
   mySignoff = (await DB.meta('signoff')) || '';
+  plaudOn = (await DB.meta('plaudOn')) !== false;
   if (!(await DB.meta('deviceName'))) await DB.meta('deviceName', /Android/i.test(navigator.userAgent) ? 'Phone' : 'Laptop');
   await load();
   $('#lock').hidden = true;
@@ -1521,6 +1681,7 @@ async function startApp() {
   go();
   lastActivity = Date.now();
   renderLockBtn();
+  appStarted = true; checkSharedIn();
 }
 (async () => {
   await DB.loadVault();
