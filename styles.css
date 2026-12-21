@@ -177,3 +177,13 @@ pre.digest { white-space: pre-wrap; background: var(--bg); border: 1px solid var
 .lock-card h2 { margin: 4px 0; font-size: 19px; }
 body.locked .app { visibility: hidden; }
 
+
+/* Keep clear of phone status bars and notches (0 everywhere else). */
+.top { padding-top: max(12px, env(safe-area-inset-top)); }
+.nav { padding-top: max(14px, env(safe-area-inset-top)); padding-bottom: max(14px, env(safe-area-inset-bottom)); }
+.view { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+@media (max-width: 860px) {
+  .top { padding-top: max(10px, env(safe-area-inset-top)); }
+  .modal-card { padding-top: max(20px, env(safe-area-inset-top)); padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+  .icon-btn { min-width: 44px; min-height: 44px; }
+}
