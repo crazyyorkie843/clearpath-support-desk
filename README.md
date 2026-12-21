@@ -21,9 +21,23 @@ and 10 reply templates written in the playbook's style. Tasks warn when text loo
 bank detail or EIN, and reply drafts are checked for the playbook's banned jargon and fluff.
 
 ## Install
-**Linux:** run `./start-linux.sh`, open http://localhost:8765 in Chrome or Chromium, and click the install icon in the address bar.
-**Android:** open the hosted HTTPS address in Chrome and choose "Add to Home screen" / "Install app".
-(Android needs HTTPS to install an offline app, so it must be opened from a hosted address, not a file.)
+Downloads are on the [Releases page](https://github.com/crazyyorkie843/clearpath-support-desk/releases/latest).
+- **Linux desktop app:** the `.deb` (Ubuntu, Mint, Pop!_OS, Debian) adds *ClearPath Support Desk* to your app menu.
+  The `.AppImage` runs on any distro (make it executable, then double-click).
+- **Android app:** install the `.apk` on the phone (allow "Install unknown apps" for your browser).
+  Backups save to *Documents › ClearPath Support Desk*.
+- **Web app:** https://crazyyorkie843.github.io/clearpath-support-desk/ (install from Chrome or Brave).
+
+Each app keeps its own data. Move data between them with *Send sync file* / *Receive sync file*.
+The packaged apps show a banner when a newer release is out.
+
+## Building
+- Web: the files at the repo root are the app; GitHub Pages serves them.
+- Desktop: `cd desktop && npm ci && npm run dist` (Electron, outputs to `desktop/dist`).
+- Android: `cd mobile && npm ci && npm run sync`, then `cd android && ./gradlew assembleRelease` (Capacitor; needs Node 24, JDK 21, Android SDK).
+- Pushing a tag like `v1.3.0` builds both on GitHub Actions and publishes a release. The Android job needs the
+  `ANDROID_SIGNING_PASSWORD` repository secret to unlock `mobile/signing/release.p12.enc`.
+- Bump the version in `platform.js` (APP_VERSION), `desktop/package.json` and `mobile/package.json` together.
 
 ## Sync between devices
 Tap **Send sync file** on one device and **Receive sync file** on the other. Moving the file is easiest with

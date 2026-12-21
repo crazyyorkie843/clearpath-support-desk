@@ -1,0 +1,7 @@
+{
+  "appId": "io.github.crazyyorkie843.clearpathdesk",
+  "appName": "Support Desk",
+  "webDir": "www",
+  "android": { "allowMixedContent": false, "captureInput": true },
+  "server": { "androidScheme": "https" }
+}

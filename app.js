@@ -34,8 +34,20 @@ function dueText(t) { if (!t.followUpDue) return ''; const c = dueClass(t); retu
 function toast(msg, ms = 2600) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toast._t); toast._t = setTimeout(() => t.hidden = true, ms); }
 function download(name, text, type = 'text/plain') {
   const blob = text instanceof Blob ? text : new Blob([text], { type });
+  if (Platform.android) return saveOnPhone(name, blob);
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+// Android app: files go to Documents/ClearPath Support Desk, with a Share button to send them on.
+async function saveOnPhone(name, blob) {
+  try {
+    const uri = await Platform.saveAndroid(name, blob);
+    openModal(`<div class="modal-head"><h2>Saved on this phone</h2></div>
+      <p class="small">In <b>Documents › ${esc(Platform.FOLDER)}</b> as <b>${esc(name)}</b>.</p>
+      <div class="modal-foot"><button class="btn" id="svShare">Share…</button><button class="btn primary" data-close>OK</button></div>`, root => {
+      $('#svShare', root).onclick = async () => { try { await Platform.share(uri, name); } catch (e) { toast('Could not share: ' + e.message); } };
+    });
+  } catch (e) { toast('Could not save the file: ' + e.message, 5000); }
 }
 function pickFile(accept) {
   return new Promise(res => { const i = document.createElement('input'); i.type = 'file'; i.accept = accept; i.onchange = () => res(i.files[0] || null); i.click(); });
@@ -971,8 +983,15 @@ async function downloadBackup(kind = 'backup') {
   await DB.meta('lastBackupAt', stamp());
   renderBanner();
 }
-const canFolder = 'showDirectoryPicker' in window;
+const canFolder = Platform.desktop || 'showDirectoryPicker' in window;
 async function chooseBackupFolder() {
+  if (Platform.desktop) {
+    const dir = await window.desktop.chooseFolder();
+    if (!dir) return;
+    await DB.meta('desktopBackupDir', dir);
+    if (await writeFolderBackup(true)) toast('Backups will be saved to that folder automatically');
+    render(); return;
+  }
   try {
     const dir = await window.showDirectoryPicker({ id: 'clearpath-backup', mode: 'readwrite' });
     await DB.meta('backupDir', dir);
@@ -982,6 +1001,7 @@ async function chooseBackupFolder() {
   } catch (e) { if (e.name !== 'AbortError') toast('Could not use that folder: ' + e.message); }
 }
 async function folderPermission(ask) {
+  if (Platform.desktop) return null;
   const dir = await DB.meta('backupDir');
   if (!dir) return null;
   let p = await dir.queryPermission({ mode: 'readwrite' });
@@ -989,11 +1009,24 @@ async function folderPermission(ask) {
   return p === 'granted' ? dir : false;
 }
 async function writeFolderBackup(ask = false) {
+  const dev = slug((await DB.meta('deviceName')) || 'device');
+  const names = [`clearpath-latest-${dev}.json`, `clearpath-daily-${dev}-${today()}.json`];
+  if (Platform.android || Platform.desktop) {
+    const deskDir = Platform.desktop && (await DB.meta('desktopBackupDir'));
+    if (Platform.desktop && !deskDir) return false;
+    const snap = JSON.stringify(await DB.snapshot(), null, 1);
+    for (const name of names) {
+      if (Platform.android) await Platform.saveAndroid(name, new Blob([snap], { type: 'application/json' }), 'Backups');
+      else await window.desktop.writeFile(deskDir, name, snap);
+    }
+    await DB.meta('lastBackupAt', stamp());
+    await DB.meta('lastFolderBackupAt', stamp());
+    return true;
+  }
   const dir = await folderPermission(ask);
   if (!dir) return false;
   const snap = JSON.stringify(await DB.snapshot(), null, 1);
-  const dev = slug((await DB.meta('deviceName')) || 'device');
-  for (const name of [`clearpath-latest-${dev}.json`, `clearpath-daily-${dev}-${today()}.json`]) {
+  for (const name of names) {
     const fh = await dir.getFileHandle(name, { create: true });
     const w = await fh.createWritable(); await w.write(snap); await w.close();
   }
@@ -1038,8 +1071,9 @@ function showConflicts(res, snap) {
 async function viewData(v) {
   const devName = (await DB.meta('deviceName')) || '';
   const lastBackup = await DB.meta('lastBackupAt');
-  const dir = await DB.meta('backupDir');
-  const perm = dir ? await dir.queryPermission({ mode: 'readwrite' }) : null;
+  const deskDir = Platform.desktop ? await DB.meta('desktopBackupDir') : null;
+  const dir = Platform.desktop ? (deskDir ? { name: deskDir } : null) : await DB.meta('backupDir');
+  const perm = Platform.desktop ? (deskDir ? 'granted' : null) : dir ? await dir.queryPermission({ mode: 'readwrite' }) : null;
   const syncLog = (await DB.meta('syncLog')) || {};
   const names = (await DB.meta('deviceNames')) || {};
   const persisted = navigator.storage && navigator.storage.persisted ? await navigator.storage.persisted() : false;
@@ -1062,7 +1096,8 @@ async function viewData(v) {
     </div>
     <div class="card"><h2>Backups</h2>
       <p class="small">Last backup: <b>${lastBackup ? fmtDT(lastBackup) : 'never'}</b></p>
-      ${canFolder ? `<p class="small">${dir ? (perm === 'granted' ? `✅ Saving automatically to the folder <b>${esc(dir.name)}</b> (a "latest" file plus one file per day).` : `Backup folder <b>${esc(dir.name)}</b> needs permission again after a restart.`) : 'Pick a folder (for example a Google Drive, Dropbox, Nextcloud or Syncthing folder, or a USB drive) and the app saves a backup there every time something changes.'}</p>
+      ${Platform.android ? `<p class="small">✅ Saving automatically to <b>Documents › ${esc(Platform.FOLDER)} › Backups</b> on this phone (a "latest" file plus one per day). To keep a copy off the phone, point Google Drive, Syncthing or similar at that folder.</p><div class="row"><button class="btn" id="nowFolderA">Back up now</button></div>`
+        : canFolder ? `<p class="small">${dir ? (perm === 'granted' ? `✅ Saving automatically to the folder <b>${esc(dir.name)}</b> (a "latest" file plus one file per day).` : `Backup folder <b>${esc(dir.name)}</b> needs permission again after a restart.`) : 'Pick a folder (for example a Google Drive, Dropbox, Nextcloud or Syncthing folder, or a USB drive) and the app saves a backup there every time something changes.'}</p>
         <div class="row">${dir && perm !== 'granted' ? '<button class="btn primary" id="reFolder">Reconnect backup folder</button>' : ''}<button class="btn ${dir ? '' : 'primary'}" id="pickFolder">${dir ? 'Change folder' : 'Choose backup folder'}</button>${dir ? '<button class="btn" id="nowFolder">Back up now</button>' : ''}</div>`
         : '<p class="small">On this device, backups are saved to your Downloads folder. Point Google Drive, Syncthing or your file manager at that folder to keep a copy off the phone.</p>'}
       <div class="row" style="margin-top:10px"><button class="btn" id="dlBackup">Download a backup file</button><button class="btn" id="restore">Restore / merge from a backup</button></div>
@@ -1082,6 +1117,7 @@ async function viewData(v) {
       <table class="simple">${Object.entries(CSV_SPEC).map(([k, s]) => `<tr><td>${esc(s.label)}</td><td>${(S[k] || []).length}</td><td><button class="btn small" data-exp="${k}">Export CSV</button> <button class="btn small" data-imp="${k}">Import CSV</button></td></tr>`).join('')}</table>
       <p class="small muted">Imports match columns by name (for example "Assigned to" → Owner, "Due date" → Follow-up due) and let you fix the match before importing. Opens in Excel, LibreOffice and Google Sheets.</p>
     </div>
+    <div class="card"><h2>About</h2><p class="small">ClearPath Support Desk ${APP_VERSION} · ${esc(Platform.name)}${Platform.native ? ` · <a href="#" id="relLink">Downloads & updates</a>` : ' · updates automatically'}</p><p class="small muted" id="updNote"></p></div>
     <div class="card"><h2>Danger zone</h2><button class="btn danger" id="wipe">Erase all data on this device</button> <span class="small muted">Download a backup first. This does not touch your other device.</span></div>`;
   if (vault) {
     $('#autoLock', v).onchange = async e => { autoLockMin = +e.target.value; await DB.meta('autoLockMin', autoLockMin); toast('Saved'); };
@@ -1090,10 +1126,12 @@ async function viewData(v) {
     $('#newRc', v).onclick = () => newRecoveryFlow();
     $('#lockOff', v).onclick = () => disableLockFlow();
   } else $('#lockOn', v).onclick = () => enableLockFlow();
+  const rl = $('#relLink', v); if (rl) rl.onclick = e => { e.preventDefault(); Platform.openExternal(`https://github.com/${REPO}/releases/latest`); };
   $('#devSave', v).onclick = async () => { await DB.meta('deviceName', $('#devName').value.trim()); toast('Saved'); };
   const pe = $('#persist', v); if (pe) pe.onclick = async () => { const ok = await navigator.storage.persist(); toast(ok ? 'Storage protected' : 'The browser said no; installing the app usually allows it'); viewData(v); };
   const pf = $('#pickFolder', v); if (pf) pf.onclick = chooseBackupFolder;
   const rf = $('#reFolder', v); if (rf) rf.onclick = async () => { if (await writeFolderBackup(true)) { toast('Backup folder reconnected'); viewData(v); renderBanner(); } };
+  const nfa = $('#nowFolderA', v); if (nfa) nfa.onclick = async () => { if (await writeFolderBackup(true)) { toast('Backed up'); viewData(v); renderBanner(); } };
   const nf = $('#nowFolder', v); if (nf) nf.onclick = async () => { if (await writeFolderBackup(true)) { toast('Backed up'); viewData(v); renderBanner(); } };
   $('#dlBackup', v).onclick = async () => { await downloadBackup('backup'); viewData(v); };
   $('#restore', v).onclick = async () => { const f = await pickFile('.json,application/json'); if (f) syncFromFile(f); };
@@ -1190,7 +1228,7 @@ function viewSearch(v) {
 }
 
 // ---------- banner, status ----------
-let bannerTimer;
+let bannerTimer, updateInfo = null;
 function renderBannerSoon() { clearTimeout(bannerTimer); bannerTimer = setTimeout(renderBanner, 200); }
 async function renderBanner() {
   const net = $('#netstatus');
@@ -1202,11 +1240,13 @@ async function renderBanner() {
   const dir = await DB.meta('backupDir');
   const hasData = S.tasks.length + S.conversations.length > 0;
   let msg = '';
-  if (dir && (await dir.queryPermission({ mode: 'readwrite' })) !== 'granted') msg = `<span>Automatic backups are paused until you reconnect the backup folder.</span><button class="btn small" id="bnRe">Reconnect</button>`;
+  if (updateInfo) msg = `<span>A new version (${esc(updateInfo.version)}) is ready.</span><button class="btn small" id="bnUpd">Download it</button>`;
+  else if (!Platform.desktop && dir && dir.queryPermission && (await dir.queryPermission({ mode: 'readwrite' })) !== 'granted') msg = `<span>Automatic backups are paused until you reconnect the backup folder.</span><button class="btn small" id="bnRe">Reconnect</button>`;
   else if (hasData && (!last || Date.now() - new Date(last) > 864e5)) msg = `<span>⚠️ ${last ? 'No backup in over a day.' : "You haven't backed up yet."}</span><button class="btn small" id="bnBk">Back up now</button><a class="small" href="#data">Set up automatic backups</a>`;
   b.innerHTML = msg ? `<div class="banner">${msg}</div>` : '';
+  const up = $('#bnUpd'); if (up) up.onclick = () => Platform.openExternal(updateInfo.url);
   const re = $('#bnRe'); if (re) re.onclick = async () => { if (await writeFolderBackup(true)) { toast('Reconnected'); renderBanner(); } };
-  const bk = $('#bnBk'); if (bk) bk.onclick = async () => { if (dir && await writeFolderBackup(true)) { toast('Backed up'); renderBanner(); } else downloadBackup('backup'); };
+  const bk = $('#bnBk'); if (bk) bk.onclick = async () => { if ((dir || Platform.native) && await writeFolderBackup(true)) { toast('Backed up'); renderBanner(); } else downloadBackup('backup'); };
 }
 window.addEventListener('online', renderBanner); window.addEventListener('offline', renderBanner);
 
@@ -1294,13 +1334,13 @@ function showRecoveryKey(code, done) {
   openModal(`<div class="modal-head"><h2>Save your recovery key</h2></div>
     <p>If you forget your passphrase, this key is the <b>only</b> way back in. No one else can recover your data.</p>
     <pre class="digest" style="font-size:20px;text-align:center;letter-spacing:.05em" id="rcCode">${esc(code)}</pre>
-    <div class="row"><button class="btn" id="rcCopy">Copy</button><button class="btn" id="rcDl">Download as a file</button><button class="btn" id="rcPrint">Print</button></div>
+    <div class="row"><button class="btn" id="rcCopy">Copy</button><button class="btn" id="rcDl">Download as a file</button>${Platform.android ? '' : '<button class="btn" id="rcPrint">Print</button>'}</div>
     <p class="small muted">Good places: a password manager (Bitwarden, 1Password, Google Password Manager), or printed and kept with your important papers. Don't keep it only on this phone or laptop.</p>
     <label style="color:var(--ink)"><input type="checkbox" id="rcSaved" style="width:auto"> I saved my recovery key somewhere safe</label>
     <div class="modal-foot"><button class="btn primary" id="rcDone" disabled>Done</button></div>`, root => {
     $('#rcCopy', root).onclick = () => copy(code);
     $('#rcDl', root).onclick = () => download('clearpath-recovery-key.txt', text);
-    $('#rcPrint', root).onclick = () => { const w = window.open('', '_blank'); if (!w) { toast('Allow pop-ups to print, or use Download'); return; } w.document.write(`<pre style="font:16px monospace;white-space:pre-wrap">${esc(text)}</pre>`); w.document.close(); w.focus(); w.print(); };
+    if ($('#rcPrint', root)) $('#rcPrint', root).onclick = () => { const w = window.open('', '_blank'); if (!w) { toast('Allow pop-ups to print, or use Download'); return; } w.document.write(`<pre style="font:16px monospace;white-space:pre-wrap">${esc(text)}</pre>`); w.document.close(); w.focus(); w.print(); };
     $('#rcSaved', root).onchange = e => { $('#rcDone', root).disabled = !e.target.checked; };
     $('#rcDone', root).onclick = () => { closeModal(); done && done(); };
   });
@@ -1451,7 +1491,8 @@ async function startApp() {
   autoLockMin = (await DB.meta('autoLockMin')) ?? 10;
   if (DB.isLocked()) showLock(); else await startApp();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
+  if (!Platform.native) { /* packaged apps */ } else setTimeout(async () => { updateInfo = await Platform.latestRelease(); if (updateInfo) renderBanner(); }, 3000);
+  if (!Platform.native && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW', e));
 })();
 
 window.__app = { S, reload, exportCSV, importCSV, syncFromFile };

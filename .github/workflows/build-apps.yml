@@ -1,0 +1,104 @@
+name: Build desktop and Android apps
+
+# Runs when a version tag like v1.3.0 is pushed, or by hand from the Actions tab.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  desktop:
+    name: Linux desktop (.deb + AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Build
+        working-directory: desktop
+        run: |
+          npm ci --no-audit --no-fund
+          npm run dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop
+          path: |
+            desktop/dist/*.deb
+            desktop/dist/*.AppImage
+
+  android:
+    name: Android (.apk)
+    runs-on: ubuntu-latest
+    env:
+      HAS_KEY: ${{ secrets.ANDROID_SIGNING_PASSWORD != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for the signing password
+        if: env.HAS_KEY != 'true'
+        run: |
+          echo "::error::Add the repository secret ANDROID_SIGNING_PASSWORD (Settings > Secrets and variables > Actions) so the Android app can be signed."
+          exit 1
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Copy the web app into the Android project
+        working-directory: mobile
+        run: |
+          npm ci --no-audit --no-fund
+          npm run copy-web
+          npx cap sync android
+      - name: Unlock the signing key
+        env:
+          ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in mobile/signing/release.p12.enc -out "$RUNNER_TEMP/release.p12" -pass env:ANDROID_SIGNING_PASSWORD
+          echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+      - name: Build the signed APK
+        working-directory: mobile/android
+        env:
+          ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+          VERSION=$(node -p "require('../package.json').version")
+          mkdir -p ../out
+          cp app/build/outputs/apk/release/app-release.apk "../out/ClearPath-Support-Desk-$VERSION.apk"
+      - name: Remove the unlocked key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.p12"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: mobile/out/*.apk
+
+  release:
+    name: Publish release
+    needs: [desktop, android]
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.desktop.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -la dist
+          cat > notes.md <<'NOTES'
+          **Linux (Ubuntu, Mint, Pop!_OS, Debian):** download the `.deb`, then open it with Software Install, or run `sudo apt install ./ClearPath-Support-Desk-*.deb`. It appears in your app menu as **ClearPath Support Desk**.
+          **Other Linux:** download the `.AppImage`, make it executable (right-click › Properties › Allow executing, or `chmod +x`), and double-click it.
+          **Android:** download the `.apk` on your phone and open it. Allow "Install unknown apps" for your browser when asked. Updates install over the old version and keep your data.
+
+          Moving from the web version? In the web app tap **Send sync file**, then **Receive sync file** in the new app.
+          NOTES
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "ClearPath Support Desk $TAG" --notes-file notes.md
+          fi
