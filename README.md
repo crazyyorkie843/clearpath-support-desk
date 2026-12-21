@@ -35,7 +35,7 @@ The packaged apps show a banner when a newer release is out.
 - Web: the files at the repo root are the app; GitHub Pages serves them.
 - Desktop: `cd desktop && npm ci && npm run dist` (Electron, outputs to `desktop/dist`).
 - Android: `cd mobile && npm ci && npm run sync`, then `cd android && ./gradlew assembleRelease` (Capacitor; needs Node 24, JDK 21, Android SDK).
-- Pushing a tag like `v1.3.0` builds both on GitHub Actions and publishes a release. The Android job needs the
+- Pushing to main with a new version number builds both on GitHub Actions and publishes a release. The Android job needs the
   `ANDROID_SIGNING_PASSWORD` repository secret to unlock `mobile/signing/release.p12.enc`.
 - Bump the version in `platform.js` (APP_VERSION), `desktop/package.json` and `mobile/package.json` together.
 

@@ -1,17 +1,41 @@
 name: Build desktop and Android apps
 
-# Runs when a version tag like v1.3.0 is pushed, or by hand from the Actions tab.
+# Runs on every push to main, but only builds when the version in desktop/package.json has no
+# release yet. So: bump the version, push, and a new release with all the installers appears.
+# Can also be run by hand from the Actions tab.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  check:
+    name: Is this a new version?
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(node -p "require('./desktop/package.json').version")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"; echo "Release v$V already exists; nothing to build."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
   desktop:
     name: Linux desktop (.deb + AppImage)
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,33 +55,39 @@ jobs:
 
   android:
     name: Android (.apk)
+    needs: check
+    if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
     env:
       HAS_KEY: ${{ secrets.ANDROID_SIGNING_PASSWORD != '' }}
     steps:
-      - uses: actions/checkout@v4
       - name: Check for the signing password
         if: env.HAS_KEY != 'true'
-        run: |
-          echo "::error::Add the repository secret ANDROID_SIGNING_PASSWORD (Settings > Secrets and variables > Actions) so the Android app can be signed."
-          exit 1
+        run: echo "::warning::Skipping Android. Add the repository secret ANDROID_SIGNING_PASSWORD (Settings > Secrets and variables > Actions) so the app can be signed."
+      - uses: actions/checkout@v4
+        if: env.HAS_KEY == 'true'
       - uses: actions/setup-node@v4
+        if: env.HAS_KEY == 'true'
         with: { node-version: 24 }
       - uses: actions/setup-java@v4
+        if: env.HAS_KEY == 'true'
         with: { distribution: temurin, java-version: 21 }
       - name: Copy the web app into the Android project
+        if: env.HAS_KEY == 'true'
         working-directory: mobile
         run: |
           npm ci --no-audit --no-fund
           npm run copy-web
           npx cap sync android
       - name: Unlock the signing key
+        if: env.HAS_KEY == 'true'
         env:
           ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in mobile/signing/release.p12.enc -out "$RUNNER_TEMP/release.p12" -pass env:ANDROID_SIGNING_PASSWORD
           echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
       - name: Build the signed APK
+        if: env.HAS_KEY == 'true'
         working-directory: mobile/android
         env:
           ANDROID_SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
@@ -71,14 +101,15 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/release.p12"
       - uses: actions/upload-artifact@v4
+        if: env.HAS_KEY == 'true'
         with:
           name: android
           path: mobile/out/*.apk
 
   release:
     name: Publish release
-    needs: [desktop, android]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/') && needs.desktop.result == 'success' }}
+    needs: [check, desktop, android]
+    if: ${{ always() && needs.desktop.result == 'success' && needs.android.result != 'failure' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -87,7 +118,7 @@ jobs:
       - name: Create or update the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.check.outputs.version }}
         run: |
           ls -la dist
           cat > notes.md <<'NOTES'
@@ -100,5 +131,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "ClearPath Support Desk $TAG" --notes-file notes.md
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "ClearPath Support Desk $TAG" --notes-file notes.md
           fi
